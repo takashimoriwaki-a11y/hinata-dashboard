@@ -6868,7 +6868,7 @@ ${todayStr}
           .where(eq(teamTools.team, input.team))
           .orderBy(asc(teamTools.sortOrder), asc(teamTools.createdAt));
       }),
-    /** チームツールリンクを作成（adminのみ） */
+    /** チームツールリンクを作成（admin / super_admin） */
     create: protectedProcedure
       .input(z.object({
         team: z.enum(["身体", "天理", "郡山北部", "郡山南部"]),
@@ -6879,7 +6879,7 @@ ${todayStr}
         sortOrder: z.number().int().default(0),
       }))
       .mutation(async ({ ctx, input }) => {
-        const canManageTTCreate = ctx.user.role === "admin";
+        const canManageTTCreate = ctx.user.role === "admin" || ctx.user.role === "super_admin";
         if (!canManageTTCreate) {
           throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ変更できます" });
         }
@@ -6899,7 +6899,7 @@ ${todayStr}
         broadcastEvent("teamTools");
         return { success: true, id: Number(result[0].insertId) };
       }),
-    /** チームツールリンクを更新（adminのみ） */
+    /** チームツールリンクを更新（admin / super_admin） */
     update: protectedProcedure
       .input(z.object({
         id: z.number().int(),
@@ -6910,7 +6910,7 @@ ${todayStr}
         sortOrder: z.number().int().optional(),
       }))
       .mutation(async ({ ctx, input }) => {
-        const canManageTTUpdate = ctx.user.role === "admin";
+        const canManageTTUpdate = ctx.user.role === "admin" || ctx.user.role === "super_admin";
         if (!canManageTTUpdate) {
           throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ変更できます" });
         }
@@ -6924,11 +6924,11 @@ ${todayStr}
         broadcastEvent("teamTools");
         return { success: true };
       }),
-    /** チームツールリンクを削除（adminのみ） */
+    /** チームツールリンクを削除（admin / super_admin） */
     delete: protectedProcedure
       .input(z.object({ id: z.number().int() }))
       .mutation(async ({ ctx, input }) => {
-        const canManageTTDelete = ctx.user.role === "admin";
+        const canManageTTDelete = ctx.user.role === "admin" || ctx.user.role === "super_admin";
         if (!canManageTTDelete) {
           throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ変更できます" });
         }
