@@ -2,7 +2,7 @@
  * 試行モード：自動割当てと手作業の割当ての比較（shared/visitAssignCompare.ts）
  */
 import { describe, it, expect } from "vitest";
-import { compareAssignments, rowsToAssignments } from "../shared/visitAssignCompare";
+import { compareAssignments, formatCountWithRoles, rowsToAssignments } from "../shared/visitAssignCompare";
 
 const dbRow = (userId: number, userName: string, slotIndex: number, patientName: string, d: string | null, t: string | null) => ({
   userId, userName, slotIndex, patientName, nextVisitDate: d, nextVisitTime: t,
@@ -37,7 +37,13 @@ describe("rowsToAssignments", () => {
 describe("compareAssignments", () => {
   it("同じ内容なら差分0（未定の表し方・氏名の空白の違いは同じとみなす）", () => {
     const r = compareAssignments(auto, rowsToAssignments(manualRows));
-    expect(r).toEqual({ diffs: [], matchedVisits: 4, autoVisits: 4, manualVisits: 4 });
+    expect(r).toEqual({
+      diffs: [],
+      matchedVisits: 4,
+      matchedByRole: { main: 0, companion: 0, unknown: 4 }, // role を付けていない自動側は「不明」
+      autoVisits: 4,
+      manualVisits: 4,
+    });
   });
 
   it("次回訪問日時・利用者・職員・順番の差を出す", () => {
@@ -60,5 +66,32 @@ describe("compareAssignments", () => {
       "森本智保：田中花子さんの次回が違います（自動：12/11 10:30 ／ 手作業：12/11 09:30）",
     );
     expect(r.matchedVisits).toBe(1);
+  });
+});
+
+describe("件数の内訳", () => {
+  it("自動側の role で一致件数を担当・同行に分ける", () => {
+    const withRoles = [
+      { ...auto[0], visits: auto[0].visits.map((v, i) => ({ ...v, role: i === 2 ? ("companion" as const) : ("main" as const) })) },
+      { ...auto[1], visits: auto[1].visits.map((v) => ({ ...v, role: "main" as const })) },
+    ];
+    const r = compareAssignments(withRoles, rowsToAssignments(manualRows));
+    expect(r.matchedByRole).toEqual({ main: 3, companion: 1, unknown: 0 });
+    expect(formatCountWithRoles(r.matchedVisits, r.matchedByRole)).toBe("4件（担当3＋同行1）");
+  });
+
+  it("差分で一致しなかった行は内訳に入れない", () => {
+    const withRoles = [
+      { ...auto[0], visits: auto[0].visits.map((v, i) => ({ ...v, role: "main" as const, nextVisitTime: i === 0 ? "10:30" : v.nextVisitTime })) },
+      { ...auto[1], visits: auto[1].visits.map((v) => ({ ...v, role: "companion" as const })) },
+    ];
+    const r = compareAssignments(withRoles, rowsToAssignments(manualRows));
+    expect(r.matchedVisits).toBe(3);
+    expect(r.matchedByRole).toEqual({ main: 2, companion: 1, unknown: 0 });
+  });
+
+  it("内訳が不明な行があれば「不明」を付ける", () => {
+    expect(formatCountWithRoles(64, { main: 55, companion: 9, unknown: 0 })).toBe("64件（担当55＋同行9）");
+    expect(formatCountWithRoles(5, { main: 3, companion: 1, unknown: 1 })).toBe("5件（担当3＋同行1＋不明1）");
   });
 });

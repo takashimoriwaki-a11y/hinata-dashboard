@@ -1517,7 +1517,7 @@ import {
 import { getNextVisitDay } from "../shared/visitDays";
 import { analyzeZestCsv, ZestCsvError } from "../shared/zestCsv";
 import { parseAssignmentText, matchAssignments } from "../shared/visitAssignParser";
-import { computeExpectedAssignments, runAssignmentChecks } from "../shared/visitAssignChecks";
+import { annotateVisitRoles, computeExpectedAssignments, runAssignmentChecks } from "../shared/visitAssignChecks";
 import {
   buildSourceMessage,
   callGemini,
@@ -3642,10 +3642,14 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
           return {
             answer2,
             preview,
+            /** preview.assignments と同じ形で、各行がCSV上の「担当」か「同行」か（CSVにない行は null） */
+            previewRoles: annotateVisitRoles(expected, parsed.assignments),
             problems,
             expectedStats: {
               staffCount: expected.assignments.length,
               visitCount: expected.assignments.reduce((n, a) => n + a.visits.length, 0),
+              mainCount: expected.assignments.reduce((n, a) => n + a.visits.filter((v) => v.role === "main").length, 0),
+              companionCount: expected.assignments.reduce((n, a) => n + a.visits.filter((v) => v.role === "companion").length, 0),
             },
           };
         } catch (e) {

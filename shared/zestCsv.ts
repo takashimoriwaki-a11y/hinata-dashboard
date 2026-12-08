@@ -198,9 +198,15 @@ export const ZEST_COLUMNS = {
 } as const;
 export type ZestColumnKey = keyof typeof ZEST_COLUMNS;
 
-/** あれば使う列（同姓同名の利用者を区別するため） */
+/**
+ * あれば使う列。
+ * - 利用者ID：同姓同名の利用者を区別するため
+ * - 同行職員2：自動割当ては同行職員1までしか扱わないため、入っていれば止める（チェック用に読むだけ）
+ */
 export const ZEST_OPTIONAL_COLUMNS = {
   patientId: "利用者ID",
+  companion2Last: "同行職員2（姓）",
+  companion2First: "同行職員2（名）",
 } as const;
 export type ZestOptionalColumnKey = keyof typeof ZEST_OPTIONAL_COLUMNS;
 
@@ -267,6 +273,8 @@ export type ZestVisit = {
   /** 担当職員（姓＋名）。空欄なら null（ZEST上で未割当て） */
   staffName: string | null;
   companionName: string | null;
+  /** 同行職員2（姓＋名）。自動割当ての対象外なので、入っていればチェックで止める */
+  companion2Name: string | null;
   cancelled: boolean;
 };
 
@@ -283,7 +291,7 @@ export function extractZestVisits(
     const idx = columns[key];
     return idx == null ? "" : (r[idx] ?? "").trim();
   };
-  const joinName = (r: string[], last: ZestColumnKey, first: ZestColumnKey) =>
+  const joinName = (r: string[], last: ZestColumnKey | ZestOptionalColumnKey, first: ZestColumnKey | ZestOptionalColumnKey) =>
     cleanPersonName(cell(r, last) + cell(r, first));
 
   const visits: ZestVisit[] = [];
@@ -298,6 +306,9 @@ export function extractZestVisits(
     const companionName = cell(r, "companionLast") || cell(r, "companionFirst")
       ? joinName(r, "companionLast", "companionFirst") || null
       : null;
+    const companion2Name = cell(r, "companion2Last") || cell(r, "companion2First")
+      ? joinName(r, "companion2Last", "companion2First") || null
+      : null;
     visits.push({
       line: i + 1,
       date,
@@ -306,6 +317,7 @@ export function extractZestVisits(
       patientKey: cell(r, "patientId") ? `id:${cell(r, "patientId")}` : `name:${patientName}`,
       staffName,
       companionName: companionName && companionName !== staffName ? companionName : null,
+      companion2Name,
       cancelled: isCancelled(cell(r, "cancel")),
     });
   }

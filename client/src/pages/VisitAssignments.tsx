@@ -18,7 +18,9 @@ import {
 } from "@shared/visitAssignParser";
 import {
   compareAssignments,
+  formatCountWithRoles,
   rowsToAssignments,
+  type ComparableAssignment,
   type CompareResult,
 } from "@shared/visitAssignCompare";
 
@@ -34,6 +36,8 @@ type TrialHistoryEntry = {
   autoVisits: number;
   manualVisits: number;
   matchedVisits: number;
+  /** matchedVisits の内訳（この項目を追加する前の記録にはない） */
+  matchedByRole?: { main: number; companion: number; unknown: number };
   diffs: number;
 };
 function loadStorage<T>(key: string, fallback: T): T {
@@ -127,7 +131,7 @@ export default function VisitAssignments() {
     error?: string;
     result?: { userCount: number; insertedCount: number };
     /** 試行モード：自動の結果（比較用） */
-    autoPreview?: ParsedAssignment[];
+    autoPreview?: ComparableAssignment[];
     /** 試行モード：手作業の割当てとの比較。null = 手作業の割当てがまだない */
     comparison?: CompareResult | null;
     comparing?: boolean;
@@ -164,7 +168,13 @@ export default function VisitAssignments() {
       // 試行モード：確定せず、手作業の割当てと比較する。
       // 下のプレビューには出さない（誤って「割り当てる」を押して手作業の結果を上書きしないため）
       if (!autoConfirm) {
-        state = { ...state, phase: "trial", autoPreview: r2.preview.assignments };
+        // 各行にCSV上の役割（担当／同行）を付けて比較する（件数の内訳表示用）
+        const autoPreview: ComparableAssignment[] = r2.preview.assignments.map((a, i) => ({
+          userId: a.userId,
+          userName: a.userName,
+          visits: a.visits.map((v, j) => ({ ...v, role: r2.previewRoles[i]?.[j] ?? null })),
+        }));
+        state = { ...state, phase: "trial", autoPreview };
         setAuto(state);
         await compareWithManual(state);
         return;
@@ -212,6 +222,7 @@ export default function VisitAssignments() {
         autoVisits: comparison.autoVisits,
         manualVisits: comparison.manualVisits,
         matchedVisits: comparison.matchedVisits,
+        matchedByRole: comparison.matchedByRole,
         diffs: comparison.diffs.length,
       };
       setTrialHistory((prev) => {
@@ -538,8 +549,8 @@ export default function VisitAssignments() {
                       <>
                         <p className={`text-sm ${auto.comparison.diffs.length === 0 ? "text-green-700 dark:text-green-400" : "text-amber-700 dark:text-amber-400"}`}>
                           {auto.comparison.diffs.length === 0
-                            ? `✅ 完全一致（${auto.comparison.matchedVisits}件）`
-                            : `差分 ${auto.comparison.diffs.length} 件（一致 ${auto.comparison.matchedVisits}件 ／ 自動 ${auto.comparison.autoVisits}件 ／ 手作業 ${auto.comparison.manualVisits}件）`}
+                            ? `✅ 完全一致 ${formatCountWithRoles(auto.comparison.matchedVisits, auto.comparison.matchedByRole)}`
+                            : `差分 ${auto.comparison.diffs.length} 件（一致 ${formatCountWithRoles(auto.comparison.matchedVisits, auto.comparison.matchedByRole)} ／ 自動 ${auto.comparison.autoVisits}件 ／ 手作業 ${auto.comparison.manualVisits}件）`}
                         </p>
                         {auto.comparison.diffs.length > 0 && (
                           <ul className="text-xs space-y-0.5 list-disc pl-4 max-h-48 overflow-y-auto">
@@ -621,7 +632,10 @@ export default function VisitAssignments() {
                           {h.problems > 0 ? `問題${h.problems}件` : "問題なし"}
                         </td>
                         <td className={`py-1 pr-2 whitespace-nowrap ${h.diffs > 0 ? "text-amber-700 dark:text-amber-400" : "text-green-700 dark:text-green-400"}`}>
-                          {h.diffs === 0 ? `完全一致 ${h.matchedVisits}件` : `差分${h.diffs}件（一致${h.matchedVisits}/手作業${h.manualVisits}）`}
+                          {(() => {
+                            const matched = h.matchedByRole ? formatCountWithRoles(h.matchedVisits, h.matchedByRole) : `${h.matchedVisits}件`;
+                            return h.diffs === 0 ? `完全一致 ${matched}` : `差分${h.diffs}件（一致${matched}/手作業${h.manualVisits}）`;
+                          })()}
                         </td>
                         <td className="py-1 whitespace-nowrap text-muted-foreground">
                           {new Date(h.comparedAt).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}

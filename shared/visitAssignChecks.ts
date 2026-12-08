@@ -14,7 +14,10 @@ export type ExpectedVisit = {
   /** 次回予定の担当職員がZESTで未設定 */
   nextIsUnassigned: boolean;
   line: number;
+  /** この職員がその訪問の担当か同行か */
+  role: VisitRole;
 };
+export type VisitRole = "main" | "companion";
 export type ExpectedAssignment = { staffName: string; visits: ExpectedVisit[] };
 
 /**
@@ -22,13 +25,19 @@ export type ExpectedAssignment = { staffName: string; visits: ExpectedVisit[] };
  * - 有効な訪問 = 利用者名あり かつ キャンセルでない
  * - 担当職員が空欄の行は対象日のリストに入れない（→ unassignedOnTarget として報告）。
  *   ただし次回訪問の検索では、担当職員が空欄（担当未定）の予定も有効な予定として含める
- * - 同行職員1がいれば、その職員のリストにも入れる
+ * - 同行職員1がいれば、その職員のリストにも入れる（role="companion"）
+ * - 同行職員2は扱わない（→ companion2OnTarget として報告し、チェックで止める）
  * - 次回 = 同じ利用者（利用者IDがあればIDで判定）の有効な訪問のうち、(日付, 開始時刻) がこの訪問より後で最も近いもの。担当者は問わない
  */
 export function computeExpectedAssignments(
   visits: ZestVisit[],
   targetDate: string,
-): { assignments: ExpectedAssignment[]; unassignedOnTarget: ZestVisit[]; missingStartOnTarget: ZestVisit[] } {
+): {
+  assignments: ExpectedAssignment[];
+  unassignedOnTarget: ZestVisit[];
+  missingStartOnTarget: ZestVisit[];
+  companion2OnTarget: ZestVisit[];
+} {
   const valid = visits.filter((v) => !v.cancelled);
   const byPatient = new Map<string, ZestVisit[]>();
   for (const v of valid) {
@@ -42,12 +51,13 @@ export function computeExpectedAssignments(
   const onTarget = valid.filter((v) => v.date === targetDate).sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
   const unassignedOnTarget = onTarget.filter((v) => !v.staffName);
   const missingStartOnTarget = onTarget.filter((v) => !v.start);
+  const companion2OnTarget = onTarget.filter((v) => !!v.companion2Name);
 
   const byStaff = new Map<string, ExpectedVisit[]>();
   for (const v of onTarget) {
     const list = byPatient.get(v.patientKey)!;
     const next = list.find((o) => o !== v && sortKey(o) > sortKey(v) && (o.date > v.date || o.start > v.start));
-    const ev: ExpectedVisit = {
+    const ev: Omit<ExpectedVisit, "role"> = {
       patientName: v.patientName,
       start: v.start,
       nextVisitDate: next?.date ?? "",
@@ -55,10 +65,11 @@ export function computeExpectedAssignments(
       nextIsUnassigned: !!next && !next.staffName,
       line: v.line,
     };
-    for (const staff of [v.staffName, v.companionName]) {
+    const roles: Array<[string | null, VisitRole]> = [[v.staffName, "main"], [v.companionName, "companion"]];
+    for (const [staff, role] of roles) {
       if (!staff) continue;
       const list = byStaff.get(staff) ?? [];
-      list.push(ev);
+      list.push({ ...ev, role });
       byStaff.set(staff, list);
     }
   }
@@ -67,13 +78,39 @@ export function computeExpectedAssignments(
     assignments: Array.from(byStaff.entries()).map(([staffName, vs]) => ({ staffName, visits: vs })),
     unassignedOnTarget,
     missingStartOnTarget,
+    companion2OnTarget,
   };
+}
+
+/**
+ * AIの回答（②）の各行が、CSV上でその職員の「担当」か「同行」かを判定する（比較の件数内訳用）。
+ * runAssignmentChecks と同じく、職員ごと・利用者ごとに出現順で対応づける。CSVに対応する行がなければ null。
+ * 戻り値は aiAssignments と同じ形（[職員][訪問]）。
+ */
+export function annotateVisitRoles(
+  expected: Pick<ReturnType<typeof computeExpectedAssignments>, "assignments">,
+  aiAssignments: RawAssignment[],
+): Array<Array<VisitRole | null>> {
+  const key = (s: string) => cleanPersonName(s);
+  const remaining = new Map(
+    expected.assignments.map((e) => [key(e.staffName), e.visits.map((v) => ({ v, used: false }))]),
+  );
+  return aiAssignments.map((a) => {
+    const pool = remaining.get(key(a.userName)) ?? [];
+    return a.visits.map((v) => {
+      const hit = pool.find((x) => !x.used && key(x.v.patientName) === key(v.patientName));
+      if (!hit) return null;
+      hit.used = true;
+      return hit.v.role;
+    });
+  });
 }
 
 export type CheckProblem = {
   kind:
     | "csv_unassigned"
     | "csv_missing_start"
+    | "csv_companion2"
     | "ai_mentions_unassigned"
     | "ai_empty"
     | "unparsed_line"
@@ -123,6 +160,15 @@ export function runAssignmentChecks(input: {
     problems.push({
       kind: "csv_missing_start",
       message: `開始時刻が空欄の訪問があります：${v.patientName}さん（CSV ${v.line}行目）`,
+    });
+  }
+
+  for (const v of expected.companion2OnTarget) {
+    problems.push({
+      kind: "csv_companion2",
+      message:
+        `同行職員2が入っている訪問があります（自動割当ては同行職員1までしか扱えません）：` +
+        `${v.patientName}さん ${v.start || "時刻なし"} 同行職員2：${v.companion2Name}（CSV ${v.line}行目）`,
     });
   }
 

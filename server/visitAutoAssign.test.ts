@@ -4,7 +4,8 @@
 import { describe, it, expect } from "vitest";
 import { analyzeZestCsv, cleanPersonName, normalizeTime } from "../shared/zestCsv";
 import { parseAssignmentText, parseNextVisitFields } from "../shared/visitAssignParser";
-import { computeExpectedAssignments, runAssignmentChecks } from "../shared/visitAssignChecks";
+import { annotateVisitRoles, computeExpectedAssignments, runAssignmentChecks } from "../shared/visitAssignChecks";
+import { compareAssignments, formatCountWithRoles, rowsToAssignments } from "../shared/visitAssignCompare";
 import { fillPromptDates, findVisitAssignPrompts, prepareCsvForAutoAssign } from "./visitAutoAssign";
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -26,7 +27,7 @@ const HEADER = quote(ZEST_HEADER_NAMES);
 let seq = 0;
 function row(cols: {
   date: string; start: string; end?: string; pl?: string; pf?: string; pid?: string; sl?: string; sf?: string;
-  cl?: string; cf?: string; cancel?: string; general?: string;
+  cl?: string; cf?: string; c2l?: string; c2f?: string; cancel?: string; general?: string;
 }) {
   const general = cols.general != null;
   const v: Record<string, string> = {
@@ -48,6 +49,8 @@ function row(cols: {
     "担当職員（名）": general ? "" : (cols.sf ?? ""),
     "同行職員1（姓）": cols.cl ?? "",
     "同行職員1（名）": cols.cf ?? "",
+    "同行職員2（姓）": cols.c2l ?? "",
+    "同行職員2（名）": cols.c2f ?? "",
     非公開予定: general ? "公開" : "",
     "参加者（姓）": general ? (cols.sl ?? "") : "",
     "参加者（名）": general ? (cols.sf ?? "") : "",
@@ -308,5 +311,100 @@ describe("プロンプト準備", () => {
     ]);
     expect([r.prompt1.id, r.prompt2.id]).toEqual([3, 2]);
     expect(() => findVisitAssignPrompts([{ ...base, id: 1, title: "①スケジュール割り当て" }])).toThrow(/②/);
+  });
+});
+
+describe("同行職員2のチェック", () => {
+  const base = [
+    HEADER,
+    row({ date: TARGET, start: "09:00", pl: "🐶田中", pf: "花子", sl: "森本", sf: "智保", cl: "西原", cf: "ゆかり", c2l: "山田", c2f: "花子" }),
+    row({ date: TARGET, start: "11:00", pl: "佐藤", pf: "太郎", sl: "森本", sf: "智保" }),
+  ];
+  const kinds = (csvLines: string[]) => {
+    const p = prepareCsvForAutoAssign(utf8(csvLines.join("\n")), TODAY, TARGET);
+    const e = computeExpectedAssignments(p.visits, TARGET);
+    return runAssignmentChecks({
+      targetDate: TARGET, expected: e, aiAssignments: [], unparsedLines: [], answerTexts: [],
+      matchStats: { totalUsers: 0, totalVisits: 0, unmatchedUsers: 0, unmatchedPatients: 0 },
+      unmatchedUserNames: [], unmatchedPatientNames: [],
+    });
+  };
+
+  it("対象日に同行職員2が入っている訪問があれば止める（行番号・氏名つき）", () => {
+    const problems = kinds(base).filter((p) => p.kind === "csv_companion2");
+    expect(problems).toHaveLength(1);
+    expect(problems[0].message).toBe(
+      "同行職員2が入っている訪問があります（自動割当ては同行職員1までしか扱えません）：田中花子さん 09:00 同行職員2：山田花子（CSV 2行目）",
+    );
+  });
+
+  it("対象日以外・キャンセル行の同行職員2では止めない", () => {
+    const lines = [
+      HEADER,
+      row({ date: TARGET, start: "11:00", pl: "佐藤", pf: "太郎", sl: "森本", sf: "智保" }),
+      row({ date: "2026-12-10", start: "09:00", pl: "佐藤", pf: "太郎", sl: "森本", sf: "智保", c2l: "山田", c2f: "花子" }),
+      row({ date: TARGET, start: "13:00", pl: "鈴木", pf: "一郎", sl: "森本", sf: "智保", c2l: "山田", c2f: "花子", cancel: "TRUE" }),
+    ];
+    expect(kinds(lines).map((p) => p.kind)).not.toContain("csv_companion2");
+  });
+
+  it("同行職員2の列がないCSVでも動く（任意列）", () => {
+    const header = ZEST_HEADER_NAMES.filter((h) => !h.startsWith("同行職員2"));
+    const csv = [quote(header), quote(header.map((h) => ({ 日付: TARGET, 開始時刻: "09:00", "利用者（姓）": "田中", "利用者（名）": "花子", "担当職員（姓）": "森本", "担当職員（名）": "智保", キャンセル: "FALSE" } as Record<string, string>)[h] ?? ""))].join("\n");
+    const p = prepareCsvForAutoAssign(utf8(csv), TODAY, TARGET);
+    expect(p.visits[0].companion2Name).toBeNull();
+    expect(computeExpectedAssignments(p.visits, TARGET).companion2OnTarget).toEqual([]);
+  });
+});
+
+describe("担当／同行の内訳", () => {
+  const prepared = prepareCsvForAutoAssign(SAMPLE_BYTES, TODAY, TARGET);
+  const expected = computeExpectedAssignments(prepared.visits, TARGET);
+
+  it("正解の各行に role が付く（同行は同行職員のリスト側だけ companion）", () => {
+    expect(Object.fromEntries(expected.assignments.map((a) => [a.staffName, a.visits.map((v) => v.role)]))).toEqual({
+      森本智保: ["main", "main", "companion", "main"],
+      西原ゆかり: ["main"],
+    });
+  });
+
+  it("AIの回答の各行に role を付ける（CSVにない行は null）", () => {
+    const parsed = parseAssignmentText(CORRECT_ANSWER + "\n［高橋誠一］次回訪問日時12月20日9時00分", TARGET);
+    // 追加した行は最後のブロック（西原）に入る
+    expect(annotateVisitRoles(expected, parsed.assignments)).toEqual([
+      ["main", "main", "companion", "main"],
+      ["main", null],
+    ]);
+  });
+
+  it("12/9と同じ規模（訪問55件・うち同行9件）なら「64件（担当55＋同行9）」と表示", () => {
+    const staffNames = [["德地", "一"], ["岡田", "二"], ["山本", "三"], ["本", "四"], ["河内", "五"], ["森脇", "六"], ["松田", "七"], ["松本", "八"], ["義永", "九"], ["西原", "十"]];
+    const lines = [HEADER];
+    for (let i = 0; i < 55; i++) {
+      const [sl, sf] = staffNames[i % staffNames.length];
+      const comp = i < 9 ? staffNames[(i + 1) % staffNames.length] : null;
+      const hh = String(8 + Math.floor(i / 6)).padStart(2, "0");
+      const mm = String((i % 6) * 10).padStart(2, "0");
+      lines.push(row({ date: TARGET, start: `${hh}:${mm}`, pl: "🔔利用者", pf: `${i}号`, pid: `P${i}`, sl, sf, cl: comp?.[0], cf: comp?.[1] }));
+    }
+    const e = computeExpectedAssignments(prepareCsvForAutoAssign(utf8(lines.join("\n")), TODAY, TARGET).visits, TARGET);
+    expect(e.assignments.flatMap((a) => a.visits).length).toBe(64);
+
+    // AIの回答＝正解、手作業＝同じ内容（DBの行）として比較する
+    const aiText = e.assignments
+      .map((a) => `【${a.staffName}】\n` + a.visits.map((v) => `［${v.patientName}］次回訪問日時未定`).join("\n"))
+      .join("\n\n");
+    const parsed = parseAssignmentText(aiText, TARGET);
+    const roles = annotateVisitRoles(e, parsed.assignments);
+    const auto = parsed.assignments.map((a, i) => ({
+      userId: i + 1, userName: a.userName,
+      visits: a.visits.map((v, j) => ({ ...v, role: roles[i][j] })),
+    }));
+    const manual = rowsToAssignments(parsed.assignments.flatMap((a, i) =>
+      a.visits.map((v, j) => ({ userId: i + 1, userName: a.userName, slotIndex: j, patientName: v.patientName, nextVisitDate: null, nextVisitTime: "unspecified" })),
+    ));
+    const r = compareAssignments(auto, manual);
+    expect(r.diffs).toEqual([]);
+    expect(formatCountWithRoles(r.matchedVisits, r.matchedByRole)).toBe("64件（担当55＋同行9）");
   });
 });

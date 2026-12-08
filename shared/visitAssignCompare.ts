@@ -8,6 +8,8 @@ export type ComparableVisit = {
   patientName: string;
   nextVisitDate: string | null;
   nextVisitTime: string | null;
+  /** 自動側のみ：CSV上でこの職員が担当か同行か（件数の内訳表示用。不明なら null/undefined） */
+  role?: "main" | "companion" | null;
 };
 export type ComparableAssignment = {
   userId: number | null;
@@ -22,8 +24,10 @@ export type CompareDiff = {
 
 export type CompareResult = {
   diffs: CompareDiff[];
-  /** 利用者・次回訪問日時まで一致した訪問の件数 */
+  /** 利用者・次回訪問日時まで一致した行の件数（職員ごとの行。同行の訪問は担当・同行の2行になる） */
   matchedVisits: number;
+  /** matchedVisits の内訳（自動側の role で数える） */
+  matchedByRole: { main: number; companion: number; unknown: number };
   autoVisits: number;
   manualVisits: number;
 };
@@ -72,6 +76,7 @@ export function compareAssignments(auto: ComparableAssignment[], manual: Compara
   const manualMap = new Map(manual.map((a) => [staffKey(a), a]));
   const diffs: CompareDiff[] = [];
   let matchedVisits = 0;
+  const matchedByRole = { main: 0, companion: 0, unknown: 0 };
   const count = (list: ComparableAssignment[]) => list.reduce((n, a) => n + a.visits.length, 0);
 
   for (const [k, m] of Array.from(manualMap.entries())) {
@@ -95,6 +100,9 @@ export function compareAssignments(auto: ComparableAssignment[], manual: Compara
       pairedOrder.push(hit.i);
       if (nextKey(hit.v) === nextKey(mv)) {
         matchedVisits++;
+        if (hit.v.role === "main") matchedByRole.main++;
+        else if (hit.v.role === "companion") matchedByRole.companion++;
+        else matchedByRole.unknown++;
       } else {
         diffs.push({
           kind: "next_visit_diff",
@@ -122,5 +130,12 @@ export function compareAssignments(auto: ComparableAssignment[], manual: Compara
     }
   }
 
-  return { diffs, matchedVisits, autoVisits: count(auto), manualVisits: count(manual) };
+  return { diffs, matchedVisits, matchedByRole, autoVisits: count(auto), manualVisits: count(manual) };
+}
+
+/** 「64件（担当55＋同行9）」の形にする。内訳が不明な行があれば「＋不明n」を付ける */
+export function formatCountWithRoles(total: number, byRole: { main: number; companion: number; unknown: number }): string {
+  const parts = [`担当${byRole.main}`, `同行${byRole.companion}`];
+  if (byRole.unknown > 0) parts.push(`不明${byRole.unknown}`);
+  return `${total}件（${parts.join("＋")}）`;
 }
