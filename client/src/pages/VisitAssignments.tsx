@@ -3,169 +3,64 @@
  * 全職員分の訪問予定をテキストで一括入力 → 解析 → 各職員のアカウントに保存
  * 【職員名】形式はブラウザ側でルール解析（サーバーAI待ちで固まらない）
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { Loader2, Sparkles, AlertCircle, CheckCircle2, X, Calendar } from "lucide-react";
+import { Loader2, Sparkles, AlertCircle, CheckCircle2, X, Calendar, FileSpreadsheet, Bot, OctagonX } from "lucide-react";
 import { toast } from "sonner";
 
-type ParsedAssignment = {
-  userId: number | null;
-  userName: string;
-  matched: boolean;
-  visits: Array<{
-    patientId: number | null;
-    patientName: string;
-    team: string | null;
-    nextVisitDate: string;
-    nextVisitTime: string;
-    matched: boolean;
-  }>;
+import {
+  matchAssignments,
+  parseRuleBased,
+  type ParsedAssignment,
+} from "@shared/visitAssignParser";
+import {
+  compareAssignments,
+  rowsToAssignments,
+  type CompareResult,
+} from "@shared/visitAssignCompare";
+
+const DOW_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
+
+// 試行モードの設定・見比べ記録（この端末のブラウザだけに保存。氏名は保存しない）
+const AUTO_CONFIRM_KEY = "visitAutoAssign.autoConfirm";
+const TRIAL_HISTORY_KEY = "visitAutoAssign.trialHistory";
+type TrialHistoryEntry = {
+  date: string;
+  comparedAt: string;
+  problems: number;
+  autoVisits: number;
+  manualVisits: number;
+  matchedVisits: number;
+  diffs: number;
 };
-
-type RawVisit = { patientName: string; nextVisitDate: string; nextVisitTime: string };
-type RawAssignment = { userName: string; visits: RawVisit[] };
-
-function normalizeName(s: string): string {
-  return s.replace(/[\s　]/g, "");
-}
-
-function parseNextVisitFields(line: string, year: number): RawVisit {
-  let rest = line
-    .replace(/^\s*(?:\d+[\.\)、．]|[・\-＊*])\s*/, "")
-    .replace(/様\s*$/, "")
-    .trim();
-  let nextVisitDate = "";
-  let nextVisitTime = "";
-
-  // 「次回」「次回訪問日時」+ 10月29日8時45分 / 10/29 8:45 など
-  const nextMatch = rest.match(
-    /次回(?:訪問日時)?\s*(\d{1,2})[\/／月](\d{1,2})日?(?:\s*[（(][^）)]*[）)])?(?:\s*(\d{1,2})[:：時](\d{0,2})分?)?/
-  );
-  if (nextMatch) {
-    const m = Number(nextMatch[1]);
-    const d = Number(nextMatch[2]);
-    nextVisitDate = `${year}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-    if (nextMatch[3] != null) {
-      const hh = String(Number(nextMatch[3])).padStart(2, "0");
-      const mm = nextMatch[4] ? String(Number(nextMatch[4])).padStart(2, "0") : "00";
-      nextVisitTime = `${hh}:${mm}`;
-    }
-    rest = rest.slice(0, nextMatch.index).trim();
-  } else {
-    const unspec = rest.match(/次回(?:訪問日時)?\s*(未定|不明)/);
-    if (unspec) {
-      nextVisitTime = "unspecified";
-      rest = rest.slice(0, unspec.index).trim();
-    }
+function loadStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
   }
-
-  const patientName = rest
-    .replace(/^[［\[]\s*/, "")
-    .replace(/\s*[］\]]$/, "")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  return {
-    patientName,
-    nextVisitDate,
-    nextVisitTime,
-  };
 }
-
-/** 【職員名】形式をルール解析 */
-function parseRuleBased(text: string, year: number): RawAssignment[] {
-  const blocks = text.split(/(?=【[^】]+】)/).map((b) => b.trim()).filter(Boolean);
-  const assignments: RawAssignment[] = [];
-  for (const block of blocks) {
-    const header = block.match(/^【([^】]+)】/);
-    if (!header) continue;
-    const userName = header[1].trim();
-    const body = block.slice(header[0].length);
-    const visits: RawVisit[] = [];
-    for (const rawLine of body.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      if (!/^(?:\d+[\.\)、．]|[・\-＊*]|[［\[])/.test(line) && !/次回/.test(line)) continue;
-      const v = parseNextVisitFields(line, year);
-      if (!v.patientName) continue;
-      visits.push(v);
-    }
-    assignments.push({ userName, visits });
+function saveStorage(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // 保存できなくても動作は続ける
   }
-  return assignments;
 }
 
-function matchAssignments(
-  raw: RawAssignment[],
-  staffList: Array<{ id: number; name: string }>,
-  patientList: Array<{ id: number; name: string; team: string | null; active?: number | null }>,
-): {
-  assignments: ParsedAssignment[];
-  stats: { totalUsers: number; totalVisits: number; unmatchedUsers: number; unmatchedPatients: number };
-} {
-  const activePatients = patientList.filter((p) => p.active == null || p.active === 1);
-  let unmatchedUsers = 0;
-  let unmatchedPatients = 0;
-  let totalVisits = 0;
-
-  const assignments = raw.map((a) => {
-    const aNorm = normalizeName(a.userName);
-    let matchedUser = staffList.find((u) => u.name === a.userName);
-    if (!matchedUser) {
-      matchedUser = staffList.find((u) => normalizeName(u.name) === aNorm);
-    }
-    if (!matchedUser) {
-      matchedUser = staffList.find((u) => {
-        const uNorm = normalizeName(u.name);
-        return uNorm.includes(aNorm) || aNorm.includes(uNorm);
-      });
-    }
-    if (!matchedUser) unmatchedUsers++;
-
-    const visits = a.visits.map((v) => {
-      const vNorm = normalizeName(v.patientName);
-      let matchedPatient = activePatients.find((p) => p.name === v.patientName);
-      if (!matchedPatient) {
-        matchedPatient = activePatients.find((p) => normalizeName(p.name) === vNorm);
-      }
-      if (!matchedPatient) {
-        matchedPatient = activePatients.find((p) => {
-          const pNorm = normalizeName(p.name);
-          return pNorm.includes(vNorm) || vNorm.includes(pNorm);
-        });
-      }
-      if (!matchedPatient) unmatchedPatients++;
-      totalVisits++;
-      return {
-        patientId: matchedPatient?.id ?? null,
-        patientName: matchedPatient?.name ?? v.patientName,
-        team: matchedPatient?.team ?? null,
-        nextVisitDate: v.nextVisitDate || "",
-        nextVisitTime: v.nextVisitTime || "",
-        matched: !!matchedPatient,
-      };
-    });
-
-    return {
-      userId: matchedUser?.id ?? null,
-      userName: matchedUser?.name ?? a.userName,
-      matched: !!matchedUser,
-      visits,
-    };
-  });
-
-  return {
-    assignments,
-    stats: {
-      totalUsers: raw.length,
-      totalVisits,
-      unmatchedUsers,
-      unmatchedPatients,
-    },
-  };
+/** ArrayBuffer → base64（大きいファイルでもスタックを溢れさせないよう分割） */
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...Array.from(bytes.subarray(i, i + chunk)));
+  }
+  return btoa(binary);
 }
 
 export default function VisitAssignments() {
@@ -180,6 +75,158 @@ export default function VisitAssignments() {
   const today = new Date();
   const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
   const [date, setDate] = useState(todayStr);
+  // 対象日付の初期値＝次の訪問日（CSVで保存した訪問日を優先。土日祝でも訪問があればその日）
+  const dateTouchedRef = useRef(false);
+  const { data: nextVisitDay } = trpc.dailyVisitAssignments.nextVisitDay.useQuery();
+  useEffect(() => {
+    if (nextVisitDay && !dateTouchedRef.current) setDate(nextVisitDay.date);
+  }, [nextVisitDay]);
+
+  // ZEST CSV
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [csvFileName, setCsvFileName] = useState<string | null>(null);
+  const csvBase64Ref = useRef<string | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const prepareCsvMutation = trpc.dailyVisitAssignments.prepareFromCsv.useMutation({
+    onSuccess: (data) => {
+      if (data.suggestedDate) {
+        dateTouchedRef.current = true;
+        setDate(data.suggestedDate);
+        toast.success(`CSVを読み込みました（${data.rowCount}件）。対象日を ${data.suggestedDate} にしました`);
+      } else {
+        toast.warning("CSVに明日以降の訪問が見つかりません");
+      }
+    },
+    onError: (err) => toast.error(`CSV読み込みエラー: ${err.message}`),
+  });
+  const csvSummary = prepareCsvMutation.data;
+
+  const handleCsvFile = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      toast.error("ファイルが大きすぎます（10MBまで）");
+      return;
+    }
+    setCsvFileName(file.name);
+    setAuto(null);
+    const csvBase64 = arrayBufferToBase64(await file.arrayBuffer());
+    csvBase64Ref.current = csvBase64;
+    prepareCsvMutation.mutate({ csvBase64, fileName: file.name });
+  };
+
+  // ===== 自動割当て（①→②→照合→確定） =====
+  type AutoState = {
+    phase: "step1" | "step2" | "assigning" | "done" | "stopped" | "error" | "trial";
+    targetDate: string;
+    answer1?: string;
+    answer2?: string;
+    prompt1Title?: string;
+    prompt2Title?: string;
+    model?: string;
+    problems?: Array<{ kind: string; message: string }>;
+    error?: string;
+    result?: { userCount: number; insertedCount: number };
+    /** 試行モード：自動の結果（比較用） */
+    autoPreview?: ParsedAssignment[];
+    /** 試行モード：手作業の割当てとの比較。null = 手作業の割当てがまだない */
+    comparison?: CompareResult | null;
+    comparing?: boolean;
+  };
+  // 自動確定：初期値オフ（試行モード）。手作業と数日見比べてからオンにする
+  const [autoConfirm, setAutoConfirmState] = useState<boolean>(() => loadStorage(AUTO_CONFIRM_KEY, false));
+  const setAutoConfirm = (v: boolean) => {
+    setAutoConfirmState(v);
+    saveStorage(AUTO_CONFIRM_KEY, v);
+  };
+  const [trialHistory, setTrialHistory] = useState<TrialHistoryEntry[]>(() => loadStorage(TRIAL_HISTORY_KEY, []));
+  const [auto, setAuto] = useState<AutoState | null>(null);
+  const step1Mutation = trpc.dailyVisitAssignments.autoAssignStep1.useMutation();
+  const step2Mutation = trpc.dailyVisitAssignments.autoAssignStep2.useMutation();
+  const autoAssignMutation = trpc.dailyVisitAssignments.bulkAssign.useMutation();
+  const autoRunning = auto?.phase === "step1" || auto?.phase === "step2" || auto?.phase === "assigning";
+  const targetDayInCsv = csvSummary?.dates.find((d) => d.date === date && d.count > 0);
+
+  const runAutoAssign = async () => {
+    const csvBase64 = csvBase64Ref.current;
+    if (!csvBase64 || !targetDayInCsv) return;
+    const targetDate = date;
+    if (autoConfirm) setPreviewData(null);
+    let state: AutoState = { phase: "step1", targetDate };
+    setAuto(state);
+    try {
+      const r1 = await step1Mutation.mutateAsync({ csvBase64, targetDate });
+      state = { ...state, phase: "step2", answer1: r1.answer1, prompt1Title: r1.prompt1Title, prompt2Title: r1.prompt2Title, model: r1.model };
+      setAuto(state);
+
+      const r2 = await step2Mutation.mutateAsync({ csvBase64, targetDate, answer1: r1.answer1 });
+      state = { ...state, answer2: r2.answer2, problems: r2.problems };
+
+      // 試行モード：確定せず、手作業の割当てと比較する。
+      // 下のプレビューには出さない（誤って「割り当てる」を押して手作業の結果を上書きしないため）
+      if (!autoConfirm) {
+        state = { ...state, phase: "trial", autoPreview: r2.preview.assignments };
+        setAuto(state);
+        await compareWithManual(state);
+        return;
+      }
+
+      setPreviewData(r2.preview);
+      if (r2.problems.length > 0) {
+        setAuto({ ...state, phase: "stopped" });
+        toast.error(`チェックで ${r2.problems.length} 件の問題が見つかったため、割り当てを止めました`);
+        return;
+      }
+
+      // 問題0件 → 確定（「訪問割当て」→「OK」に相当）
+      setAuto({ ...state, phase: "assigning" });
+      const assignments = r2.preview.assignments
+        .filter((a) => a.userId !== null)
+        .map((a) => ({ userId: a.userId!, userName: a.userName, visits: a.visits }));
+      const result = await autoAssignMutation.mutateAsync({ date: targetDate, assignments });
+      utils.dailyVisitAssignments.getAllByDate.invalidate({ date: targetDate });
+      setAuto({ ...state, phase: "done", result });
+      toast.success(`✅ ${targetDate}：${result.userCount}名に合計${result.insertedCount}件を割り当てました`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setAuto({ ...state, phase: "error", error: message });
+      toast.error(`自動割当てエラー: ${message}`);
+    }
+  };
+
+  /** 試行モード：その日に手作業で割り当て済みの内容（DB）を取り直して比較する */
+  const compareWithManual = async (base: AutoState) => {
+    if (!base.autoPreview) return;
+    setAuto({ ...base, comparing: true });
+    try {
+      const { assignments: rows } = await utils.client.dailyVisitAssignments.getAllByDate.query({ date: base.targetDate });
+      if (rows.length === 0) {
+        setAuto({ ...base, comparing: false, comparison: null });
+        return;
+      }
+      const comparison = compareAssignments(base.autoPreview, rowsToAssignments(rows));
+      setAuto({ ...base, comparing: false, comparison });
+      const entry: TrialHistoryEntry = {
+        date: base.targetDate,
+        comparedAt: new Date().toISOString(),
+        problems: base.problems?.length ?? 0,
+        autoVisits: comparison.autoVisits,
+        manualVisits: comparison.manualVisits,
+        matchedVisits: comparison.matchedVisits,
+        diffs: comparison.diffs.length,
+      };
+      setTrialHistory((prev) => {
+        const next = [entry, ...prev.filter((e) => e.date !== entry.date)]
+          .sort((a, b) => b.date.localeCompare(a.date))
+          .slice(0, 30);
+        saveStorage(TRIAL_HISTORY_KEY, next);
+        return next;
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setAuto({ ...base, comparing: false });
+      toast.error(`比較エラー: ${message}`);
+    }
+  };
 
   const utils = trpc.useUtils();
   const { data: staffList = [] } = trpc.staff.listForForm.useQuery();
@@ -215,8 +262,7 @@ export default function VisitAssignments() {
       return;
     }
 
-    const year = new Date().getFullYear();
-    const raw = parseRuleBased(text, year);
+    const raw = parseRuleBased(text, date);
 
     // 【職員名】形式ならサーバーAIを呼ばず即プレビュー
     if (raw.length > 0) {
@@ -257,7 +303,10 @@ export default function VisitAssignments() {
       toast.error("マッチした職員がいません");
       return;
     }
-    if (!window.confirm(`${date}の${validAssignments.length}名分の訪問予定を割り当てます。\n（既存の割り当ては上書きされます）よろしいですか？`)) {
+    const problemNote = auto?.phase === "stopped" && auto.problems?.length
+      ? `\n\n⚠️ 自動チェックで ${auto.problems.length} 件の問題が出ています。内容を確認したうえで進めてください。`
+      : "";
+    if (!window.confirm(`${date}の${validAssignments.length}名分の訪問予定を割り当てます。\n（既存の割り当ては上書きされます）よろしいですか？${problemNote}`)) {
       return;
     }
     assignMutation.mutate({ date, assignments: validAssignments });
@@ -265,6 +314,328 @@ export default function VisitAssignments() {
 
   return (
     <div className="space-y-4">
+      {/* ZEST CSV から自動作成 */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <FileSpreadsheet className="w-5 h-5" />
+            ZEST CSVから自動作成
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div
+            onDragOver={(e) => { e.preventDefault(); setIsDragOver(true); }}
+            onDragLeave={() => setIsDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragOver(false);
+              void handleCsvFile(e.dataTransfer.files?.[0]);
+            }}
+            onClick={() => fileInputRef.current?.click()}
+            className={`border-2 border-dashed rounded-lg p-4 text-center text-sm cursor-pointer transition-colors ${
+              isDragOver ? "border-purple-500 bg-purple-50 dark:bg-purple-900/20" : "border-border hover:bg-muted/50"
+            }`}
+          >
+            {prepareCsvMutation.isPending ? (
+              <span className="inline-flex items-center gap-1 text-muted-foreground">
+                <Loader2 className="w-4 h-4 animate-spin" />読み込み中...
+              </span>
+            ) : (
+              <span className="text-muted-foreground">
+                {csvFileName ? `📄 ${csvFileName}（クリックで選び直し）` : "ZESTの訪問予定CSVをここにドロップ、またはクリックして選択"}
+              </span>
+            )}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".csv,text/csv"
+              className="hidden"
+              onChange={(e) => {
+                void handleCsvFile(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+          </div>
+
+          {csvSummary && (
+            <div className="space-y-2">
+              <div className="text-xs text-muted-foreground">
+                {csvSummary.rowCount}件読み込み（日付列: {csvSummary.dateColumn.headerName ?? `${csvSummary.dateColumn.columnIndex + 1}列目`}
+                {" / "}文字コード: {csvSummary.encoding}
+                {csvSummary.pastRowCount > 0 && ` / 今日以前 ${csvSummary.pastRowCount}件は対象外`}
+                {csvSummary.skippedRowCount > 0 && ` / 日付なし ${csvSummary.skippedRowCount}行を除外`}）
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {csvSummary.dates.filter((d) => d.isFuture).map((d) => {
+                  const [, m, dd] = d.date.split("-").map(Number);
+                  const offDay = d.dow === 0 || d.dow === 6 || d.isHoliday;
+                  const selected = d.date === date;
+                  return (
+                    <button
+                      key={d.date}
+                      type="button"
+                      disabled={d.count === 0}
+                      onClick={() => {
+                        dateTouchedRef.current = true;
+                        setDate(d.date);
+                      }}
+                      className={`text-xs px-2 py-1 rounded border transition-colors ${
+                        selected
+                          ? "bg-purple-600 border-purple-600 text-white"
+                          : d.count === 0
+                            ? "border-border text-muted-foreground/50 cursor-not-allowed"
+                            : "border-border hover:bg-muted"
+                      }`}
+                      title={d.count === 0 ? "訪問なし" : "この日を対象日にする"}
+                    >
+                      <span className={!selected && offDay ? "text-red-600 dark:text-red-400" : ""}>
+                        {m}/{dd}({DOW_LABELS[d.dow]}{d.isHoliday ? "・祝" : ""})
+                      </span>{" "}
+                      {d.count}件
+                      {d.unassignedCount > 0 && (
+                        <span className={selected ? "" : "text-red-600 dark:text-red-400"}>（未割当{d.unassignedCount}）</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+              {csvSummary.suggestedDate && (
+                <p className="text-xs text-muted-foreground">
+                  対象日は「今日より後で訪問がある最初の日」を自動で選んでいます（土日祝も訪問があれば対象）。
+                </p>
+              )}
+              {csvSummary.missingColumns.length > 0 && (
+                <p className="text-xs text-red-600 dark:text-red-400">
+                  ZESTの列が足りないため自動割当てできません（不足：{csvSummary.missingColumns.join("、")}）
+                </p>
+              )}
+            </div>
+          )}
+
+          <label className="flex items-start gap-2 text-sm cursor-pointer select-none">
+            <input
+              type="checkbox"
+              className="mt-1"
+              checked={autoConfirm}
+              disabled={autoRunning}
+              onChange={(e) => {
+                if (e.target.checked && !window.confirm("自動確定をオンにします。チェックで問題が0件のときは、確認なしで割り当てを確定（上書き）します。よろしいですか？")) return;
+                setAutoConfirm(e.target.checked);
+              }}
+            />
+            <span>
+              自動確定する
+              <span className="block text-xs text-muted-foreground">
+                {autoConfirm
+                  ? "オン：チェックで問題0件なら確定まで自動で行います（問題があれば止めます）"
+                  : "オフ（試行モード）：確定せず、手作業で割り当てた内容と比べます。数日見比べて一致を確認してからオンにしてください"}
+              </span>
+            </span>
+          </label>
+
+          {csvSummary && csvSummary.missingColumns.length === 0 && (
+            <div className="flex items-center justify-end gap-2">
+              {targetDayInCsv && (
+                <span className="text-xs text-muted-foreground">
+                  対象日 {date}（{targetDayInCsv.count}件）
+                </span>
+              )}
+              <Button
+                onClick={runAutoAssign}
+                disabled={autoRunning || !targetDayInCsv}
+                className="bg-purple-600 hover:bg-purple-700 text-white"
+              >
+                {autoRunning ? (
+                  <><Loader2 className="w-4 h-4 mr-1 animate-spin" />実行中...</>
+                ) : (
+                  <><Bot className="w-4 h-4 mr-1" />{autoConfirm ? "①②を実行して自動割当て" : "①②を実行して比較（試行）"}</>
+                )}
+              </Button>
+            </div>
+          )}
+
+          {auto && (
+            <div className="space-y-2 border-t pt-3">
+              <ol className="text-sm space-y-1">
+                {([
+                  ["step1", "① スケジュール割り当て（Gemini）"],
+                  ["step2", "② ダブルチェック（Gemini）＋CSV照合"],
+                  ["assigning", auto.phase === "trial" ? "手作業の割当てと比較（試行モード：確定しない）" : "割り当て確定"],
+                ] as const).map(([key, label], i) => {
+                  const order = ["step1", "step2", "assigning", "done"];
+                  const cur =
+                    auto.phase === "stopped" ? 2
+                    : auto.phase === "trial" ? (auto.comparing ? 2 : 3)
+                    : auto.phase === "error" ? -1
+                    : order.indexOf(auto.phase);
+                  const doneStep = cur > i || auto.phase === "done";
+                  const active = cur === i && auto.phase !== "done";
+                  const stoppedHere = auto.phase === "stopped" && i === 2;
+                  return (
+                    <li key={key} className="flex items-center gap-2">
+                      {stoppedHere ? (
+                        <OctagonX className="w-4 h-4 text-red-600" />
+                      ) : active ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-purple-600" />
+                      ) : doneStep ? (
+                        <CheckCircle2 className="w-4 h-4 text-green-600" />
+                      ) : (
+                        <span className="w-4 h-4 rounded-full border border-border inline-block" />
+                      )}
+                      <span className={stoppedHere ? "text-red-700 dark:text-red-400 font-medium" : ""}>
+                        {stoppedHere ? "割り当てを止めました（問題あり）" : label}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ol>
+
+              {auto.phase === "done" && auto.result && (
+                <div className="text-sm rounded-md p-3 bg-green-50 dark:bg-green-900/20 text-green-800 dark:text-green-300">
+                  ✅ {auto.targetDate} の訪問予定を {auto.result.userCount}名・{auto.result.insertedCount}件 割り当てました（チェック問題 0件）
+                </div>
+              )}
+
+              {auto.phase === "trial" && (
+                <div className="space-y-2">
+                  <div
+                    className={`text-sm rounded-md p-3 ${
+                      auto.problems && auto.problems.length > 0
+                        ? "bg-red-50 dark:bg-red-900/20 text-red-800 dark:text-red-300"
+                        : "bg-green-50 dark:bg-green-900/20 text-green-800 dark:text-green-300"
+                    }`}
+                  >
+                    <p className="font-semibold">
+                      自動チェック：{auto.problems && auto.problems.length > 0
+                        ? `問題 ${auto.problems.length} 件（自動確定オンなら止まっていました）`
+                        : "問題 0 件（自動確定オンなら確定していました）"}
+                    </p>
+                    {auto.problems && auto.problems.length > 0 && (
+                      <ul className="text-xs space-y-0.5 list-disc pl-4 mt-1 max-h-48 overflow-y-auto">
+                        {auto.problems.map((p, i) => <li key={i}>{p.message}</li>)}
+                      </ul>
+                    )}
+                  </div>
+
+                  <div className="rounded-md p-3 border border-border space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-semibold">手作業の割当てとの比較（{auto.targetDate}）</p>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={auto.comparing}
+                        onClick={() => void compareWithManual(auto)}
+                      >
+                        {auto.comparing ? <Loader2 className="w-3 h-3 animate-spin" /> : "再比較"}
+                      </Button>
+                    </div>
+                    {auto.comparison === null && (
+                      <p className="text-xs text-muted-foreground">
+                        この日の手作業の割当てはまだありません。いつもの手順（NotebookLM → 貼り付け → 割り当て）で割り当てた後に「再比較」を押してください。
+                      </p>
+                    )}
+                    {auto.comparison && (
+                      <>
+                        <p className={`text-sm ${auto.comparison.diffs.length === 0 ? "text-green-700 dark:text-green-400" : "text-amber-700 dark:text-amber-400"}`}>
+                          {auto.comparison.diffs.length === 0
+                            ? `✅ 完全一致（${auto.comparison.matchedVisits}件）`
+                            : `差分 ${auto.comparison.diffs.length} 件（一致 ${auto.comparison.matchedVisits}件 ／ 自動 ${auto.comparison.autoVisits}件 ／ 手作業 ${auto.comparison.manualVisits}件）`}
+                        </p>
+                        {auto.comparison.diffs.length > 0 && (
+                          <ul className="text-xs space-y-0.5 list-disc pl-4 max-h-48 overflow-y-auto">
+                            {auto.comparison.diffs.map((d, i) => <li key={i}>{d.message}</li>)}
+                          </ul>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {auto.phase === "error" && (
+                <div className="text-sm rounded-md p-3 bg-red-50 dark:bg-red-900/20 text-red-800 dark:text-red-300">
+                  エラーで止まりました：{auto.error}
+                </div>
+              )}
+
+              {auto.phase === "stopped" && auto.problems && (
+                <div className="rounded-md p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 space-y-1">
+                  <p className="text-sm font-semibold text-red-800 dark:text-red-300">
+                    チェックで {auto.problems.length} 件の問題が見つかったため、確定していません
+                  </p>
+                  <ul className="text-xs text-red-800 dark:text-red-300 space-y-0.5 list-disc pl-4 max-h-64 overflow-y-auto">
+                    {auto.problems.map((p, i) => (
+                      <li key={i}>{p.message}</li>
+                    ))}
+                  </ul>
+                  <p className="text-xs text-muted-foreground pt-1">
+                    ZESTやダッシュボードの登録を直してからCSVを取り直して再実行するか、下のプレビューを確認して手動で割り当ててください。
+                  </p>
+                </div>
+              )}
+
+              {(auto.answer1 || auto.answer2) && (
+                <details className="text-xs">
+                  <summary className="cursor-pointer text-muted-foreground">
+                    Geminiの回答を見る（{auto.model}／{auto.prompt1Title}・{auto.prompt2Title}）
+                  </summary>
+                  <div className="grid gap-2 md:grid-cols-2 mt-2">
+                    {auto.answer1 && (
+                      <div>
+                        <div className="font-medium mb-1">①の回答</div>
+                        <pre className="whitespace-pre-wrap bg-muted rounded p-2 max-h-80 overflow-y-auto">{auto.answer1}</pre>
+                      </div>
+                    )}
+                    {auto.answer2 && (
+                      <div>
+                        <div className="font-medium mb-1">②の回答（割り当てに使用）</div>
+                        <pre className="whitespace-pre-wrap bg-muted rounded p-2 max-h-80 overflow-y-auto">{auto.answer2}</pre>
+                      </div>
+                    )}
+                  </div>
+                </details>
+              )}
+            </div>
+          )}
+
+          {trialHistory.length > 0 && (
+            <details className="text-xs border-t pt-3">
+              <summary className="cursor-pointer text-muted-foreground">
+                試行モードの見比べ記録（{trialHistory.length}日分・この端末に保存）
+              </summary>
+              <div className="overflow-x-auto mt-2">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-muted-foreground text-left">
+                      <th className="py-1 pr-2 font-medium">対象日</th>
+                      <th className="py-1 pr-2 font-medium">チェック</th>
+                      <th className="py-1 pr-2 font-medium">手作業との比較</th>
+                      <th className="py-1 font-medium">比較した日時</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {trialHistory.map((h) => (
+                      <tr key={h.date} className="border-t border-border">
+                        <td className="py-1 pr-2 whitespace-nowrap">{h.date}</td>
+                        <td className={`py-1 pr-2 whitespace-nowrap ${h.problems > 0 ? "text-red-600 dark:text-red-400" : "text-green-700 dark:text-green-400"}`}>
+                          {h.problems > 0 ? `問題${h.problems}件` : "問題なし"}
+                        </td>
+                        <td className={`py-1 pr-2 whitespace-nowrap ${h.diffs > 0 ? "text-amber-700 dark:text-amber-400" : "text-green-700 dark:text-green-400"}`}>
+                          {h.diffs === 0 ? `完全一致 ${h.matchedVisits}件` : `差分${h.diffs}件（一致${h.matchedVisits}/手作業${h.manualVisits}）`}
+                        </td>
+                        <td className="py-1 whitespace-nowrap text-muted-foreground">
+                          {new Date(h.comparedAt).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
+        </CardContent>
+      </Card>
+
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -284,7 +655,10 @@ export default function VisitAssignments() {
             <input
               type="date"
               value={date}
-              onChange={(e) => setDate(e.target.value)}
+              onChange={(e) => {
+                dateTouchedRef.current = true;
+                setDate(e.target.value);
+              }}
               className="text-sm border rounded-md px-3 py-2 bg-background"
             />
           </div>

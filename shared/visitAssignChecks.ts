@@ -1,0 +1,225 @@
+/**
+ * 自動割当てのチェック。
+ * プロンプト①のルール（キャンセル除外・担当＋同行・開始時刻・担当者不問の次回訪問）をコードで再現した「正解」と、
+ * Gemini（②ダブルチェック後）の回答を突き合わせる。問題が1つでもあれば自動確定しない。
+ */
+import { cleanPersonName, type ZestVisit } from "./zestCsv";
+import type { MatchStats, RawAssignment } from "./visitAssignParser";
+
+export type ExpectedVisit = {
+  patientName: string;
+  start: string;
+  nextVisitDate: string;
+  nextVisitTime: string;
+  /** 次回予定の担当職員がZESTで未設定 */
+  nextIsUnassigned: boolean;
+  line: number;
+};
+export type ExpectedAssignment = { staffName: string; visits: ExpectedVisit[] };
+
+/**
+ * CSVから対象日の職員別リストと次回訪問日時を計算する。
+ * - 有効な訪問 = 利用者名あり かつ キャンセルでない
+ * - 担当職員が空欄の行は対象日のリストに入れない（→ unassignedOnTarget として報告）。
+ *   ただし次回訪問の検索では、担当職員が空欄（担当未定）の予定も有効な予定として含める
+ * - 同行職員1がいれば、その職員のリストにも入れる
+ * - 次回 = 同じ利用者（利用者IDがあればIDで判定）の有効な訪問のうち、(日付, 開始時刻) がこの訪問より後で最も近いもの。担当者は問わない
+ */
+export function computeExpectedAssignments(
+  visits: ZestVisit[],
+  targetDate: string,
+): { assignments: ExpectedAssignment[]; unassignedOnTarget: ZestVisit[]; missingStartOnTarget: ZestVisit[] } {
+  const valid = visits.filter((v) => !v.cancelled);
+  const byPatient = new Map<string, ZestVisit[]>();
+  for (const v of valid) {
+    const list = byPatient.get(v.patientKey) ?? [];
+    list.push(v);
+    byPatient.set(v.patientKey, list);
+  }
+  const sortKey = (v: ZestVisit) => `${v.date} ${v.start || "99:99"} ${String(v.line).padStart(6, "0")}`;
+  byPatient.forEach((list) => list.sort((a, b) => sortKey(a).localeCompare(sortKey(b))));
+
+  const onTarget = valid.filter((v) => v.date === targetDate).sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
+  const unassignedOnTarget = onTarget.filter((v) => !v.staffName);
+  const missingStartOnTarget = onTarget.filter((v) => !v.start);
+
+  const byStaff = new Map<string, ExpectedVisit[]>();
+  for (const v of onTarget) {
+    const list = byPatient.get(v.patientKey)!;
+    const next = list.find((o) => o !== v && sortKey(o) > sortKey(v) && (o.date > v.date || o.start > v.start));
+    const ev: ExpectedVisit = {
+      patientName: v.patientName,
+      start: v.start,
+      nextVisitDate: next?.date ?? "",
+      nextVisitTime: next ? next.start : "unspecified",
+      nextIsUnassigned: !!next && !next.staffName,
+      line: v.line,
+    };
+    for (const staff of [v.staffName, v.companionName]) {
+      if (!staff) continue;
+      const list = byStaff.get(staff) ?? [];
+      list.push(ev);
+      byStaff.set(staff, list);
+    }
+  }
+
+  return {
+    assignments: Array.from(byStaff.entries()).map(([staffName, vs]) => ({ staffName, visits: vs })),
+    unassignedOnTarget,
+    missingStartOnTarget,
+  };
+}
+
+export type CheckProblem = {
+  kind:
+    | "csv_unassigned"
+    | "csv_missing_start"
+    | "ai_mentions_unassigned"
+    | "ai_empty"
+    | "unparsed_line"
+    | "unmatched_user"
+    | "unmatched_patient"
+    | "missing_staff"
+    | "extra_staff"
+    | "missing_visit"
+    | "extra_visit"
+    | "next_visit_mismatch"
+    | "order_mismatch";
+  message: string;
+};
+
+const UNASSIGNED_RE = /未割り?当て?|未割付|担当(?:者|職員)?(?:なし|未定|未設定)/;
+
+function fmtNext(date: string, time: string): string {
+  if (!date) return "未定";
+  const [, m, d] = date.split("-").map(Number);
+  return time && time !== "unspecified" ? `${m}/${d} ${time}` : `${m}/${d}（時刻なし）`;
+}
+
+export function runAssignmentChecks(input: {
+  targetDate: string;
+  expected: ReturnType<typeof computeExpectedAssignments>;
+  /** ②の回答を解析した結果（マスタ照合前の生の名前） */
+  aiAssignments: RawAssignment[];
+  unparsedLines: string[];
+  /** ①・②の回答本文（「未割当て」の記載チェック用） */
+  answerTexts: Array<{ label: string; text: string }>;
+  /** マスタ照合結果 */
+  matchStats: MatchStats;
+  unmatchedUserNames: string[];
+  unmatchedPatientNames: string[];
+}): CheckProblem[] {
+  const problems: CheckProblem[] = [];
+  const { expected } = input;
+
+  // --- CSV（ZEST）側 ---
+  for (const v of expected.unassignedOnTarget) {
+    problems.push({
+      kind: "csv_unassigned",
+      message: `ZESTで担当職員が未設定の訪問があります：${v.patientName}さん ${v.start || "時刻なし"}（CSV ${v.line}行目）`,
+    });
+  }
+  for (const v of expected.missingStartOnTarget) {
+    problems.push({
+      kind: "csv_missing_start",
+      message: `開始時刻が空欄の訪問があります：${v.patientName}さん（CSV ${v.line}行目）`,
+    });
+  }
+
+  // --- AIの回答本文 ---
+  for (const { label, text } of input.answerTexts) {
+    const lines = text.split(/\r?\n/).filter((l) => UNASSIGNED_RE.test(l));
+    for (const l of lines) {
+      problems.push({ kind: "ai_mentions_unassigned", message: `${label}の回答に未割当ての記載があります：${l.trim()}` });
+    }
+  }
+  if (input.aiAssignments.length === 0) {
+    problems.push({ kind: "ai_empty", message: "②の回答から【職員名】のリストを読み取れませんでした" });
+  }
+  for (const l of input.unparsedLines) {
+    problems.push({ kind: "unparsed_line", message: `解析できない行があります：${l}` });
+  }
+
+  // --- マスタ照合（プレビューの未マッチ） ---
+  for (const n of input.unmatchedUserNames) {
+    problems.push({ kind: "unmatched_user", message: `職員がダッシュボードに見つかりません：${n}` });
+  }
+  for (const n of input.unmatchedPatientNames) {
+    problems.push({ kind: "unmatched_patient", message: `利用者がダッシュボードに見つかりません：${n}` });
+  }
+
+  // --- CSVから計算した正解との突き合わせ ---
+  const key = (s: string) => cleanPersonName(s);
+  const aiByStaff = new Map<string, RawAssignment>();
+  for (const a of input.aiAssignments) {
+    const k = key(a.userName);
+    const existing = aiByStaff.get(k);
+    if (existing) existing.visits.push(...a.visits);
+    else aiByStaff.set(k, { userName: a.userName, visits: [...a.visits] });
+  }
+  const expByStaff = new Map(expected.assignments.map((e) => [key(e.staffName), e]));
+
+  for (const [k, e] of Array.from(expByStaff.entries())) {
+    const ai = aiByStaff.get(k);
+    if (!ai) {
+      problems.push({
+        kind: "missing_staff",
+        message: `職員が回答から抜けています：${e.staffName}（${e.visits.length}件：${e.visits.map((v) => v.patientName).join("、")}）`,
+      });
+      continue;
+    }
+
+    // 利用者ごとに出現順で対応づける（同日2回訪問にも対応）
+    const aiRemaining = ai.visits.map((v, i) => ({ v, i, used: false }));
+    const pairedAiOrder: number[] = [];
+    for (const ev of e.visits) {
+      const hit = aiRemaining.find((x) => !x.used && key(x.v.patientName) === key(ev.patientName));
+      if (!hit) {
+        problems.push({
+          kind: "missing_visit",
+          message: `${e.staffName}：${ev.patientName}さん（${ev.start}）が回答にありません`,
+        });
+        continue;
+      }
+      hit.used = true;
+      pairedAiOrder.push(hit.i);
+      const aiTime = hit.v.nextVisitTime || "";
+      const sameDate = hit.v.nextVisitDate === ev.nextVisitDate;
+      const sameTime =
+        ev.nextVisitTime === "unspecified"
+          ? !hit.v.nextVisitDate
+          : aiTime === ev.nextVisitTime;
+      if (!sameDate || !sameTime) {
+        problems.push({
+          kind: "next_visit_mismatch",
+          message:
+            `${e.staffName}：${ev.patientName}さんの次回訪問が違います（AI：${fmtNext(hit.v.nextVisitDate, aiTime)} ／ CSV：${fmtNext(ev.nextVisitDate, ev.nextVisitTime)}）` +
+            (ev.nextIsUnassigned ? "※CSVの次回予定は担当職員が未設定です" : ""),
+        });
+      }
+    }
+    for (const x of aiRemaining.filter((x) => !x.used)) {
+      problems.push({
+        kind: "extra_visit",
+        message: `${ai.userName}：${x.v.patientName}さんはCSVの対象日の訪問にありません`,
+      });
+    }
+    const sorted = [...pairedAiOrder].sort((a, b) => a - b);
+    if (pairedAiOrder.some((n, i) => n !== sorted[i])) {
+      problems.push({
+        kind: "order_mismatch",
+        message: `${e.staffName}：訪問順が開始時刻順になっていません（CSV：${e.visits.map((v) => `${v.patientName} ${v.start}`).join(" → ")}）`,
+      });
+    }
+  }
+  for (const [k, ai] of Array.from(aiByStaff.entries())) {
+    if (!expByStaff.has(k)) {
+      problems.push({
+        kind: "extra_staff",
+        message: `CSVでは対象日に訪問がない職員が回答に含まれています：${ai.userName}（${ai.visits.length}件）`,
+      });
+    }
+  }
+
+  return problems;
+}

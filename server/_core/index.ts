@@ -8,7 +8,9 @@ import { registerGoogleAuthRoutes } from "./googleAuth";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
-import { deleteAllTodayScreenshots, moveTomorrowToToday, rotateScheduleDays, getTodayDueTasks, getPatients, getAllUsers, getCommentsByDate, deleteCommentsByDate, cleanupExpiredDeletedTasks, getAlcoholCheckSpreadsheet, getUncheckedOutStaffForReminder, isJstWeekdayNotHoliday, getNextBusinessDayJst, hasDailyVisitAssignmentsForDate } from "../db";
+import { deleteAllTodayScreenshots, moveTomorrowToToday, rotateScheduleDays, getTodayDueTasks, getPatients, getAllUsers, getCommentsByDate, deleteCommentsByDate, cleanupExpiredDeletedTasks, getAlcoholCheckSpreadsheet, getUncheckedOutStaffForReminder, isJstWeekdayNotHoliday, hasDailyVisitAssignmentsForDate, getVisitDayStore } from "../db";
+import { getNextVisitDay, isVisitDay } from "../../shared/visitDays";
+import { getTodayJstKey } from "../../shared/patientTaskFilter";
 import { notifyOwner } from "./notification";
 import multer from "multer";
 import { ENV } from "./env";
@@ -1952,7 +1954,7 @@ function scheduleCheckoutReminder() {
 }
 scheduleCheckoutReminder();
 
-// ========== 平日20:00（JST）に翌営業日の訪問予定未割り当てをGoogle Chatへ通知 ==========
+// ========== 訪問日の20:00（JST）に次の訪問日の訪問予定未割り当てをGoogle Chatへ通知 ==========
 async function postVisitAssignReminderToGoogleChat(): Promise<void> {
   const webhookUrl = process.env.GOOGLE_CHAT_CHECKOUT_WEBHOOK_URL?.trim();
   if (!webhookUrl) {
@@ -1960,17 +1962,20 @@ async function postVisitAssignReminderToGoogleChat(): Promise<void> {
     return;
   }
 
-  const nextBizDay = getNextBusinessDayJst();
+  const store = await getVisitDayStore();
+  const { date: nextBizDay, source } = getNextVisitDay(getTodayJstKey(), store);
   const hasAssignments = await hasDailyVisitAssignmentsForDate(nextBizDay);
   if (hasAssignments) {
-    console.log(`[VisitAssignReminder] 翌営業日 ${nextBizDay} は割り当て済み（投稿しません）`);
+    console.log(`[VisitAssignReminder] 次の訪問日 ${nextBizDay}（${source}）は割り当て済み（投稿しません）`);
     return;
   }
 
+  const [y, m, d] = nextBizDay.split("-").map(Number);
+  const dow = "日月火水木金土"[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
   const text = [
     "⚠️ 訪問予定割り当てリマインド（20:00）",
     "",
-    `翌営業日（${nextBizDay}）の訪問先割り当てが、まだ登録されていません。`,
+    `次の訪問日（${m}/${d}（${dow}））の訪問先割り当てが、まだ登録されていません。`,
     "",
     "割当担当者の方へ",
     "ひなたダッシュボードの管理画面から割り当てをお願いします。",
@@ -1987,7 +1992,7 @@ async function postVisitAssignReminderToGoogleChat(): Promise<void> {
     throw new Error(`Google Chat Webhook失敗: ${res.status} ${body}`);
   }
 
-  console.log(`[VisitAssignReminder] 翌営業日 ${nextBizDay} の未割り当てをGoogle Chatへ投稿しました`);
+  console.log(`[VisitAssignReminder] 次の訪問日 ${nextBizDay}（${source}）の未割り当てをGoogle Chatへ投稿しました`);
 }
 
 function scheduleVisitAssignReminder() {
@@ -2001,9 +2006,14 @@ function scheduleVisitAssignReminder() {
     const m = jstNow.getUTCMinutes();
     const dateStr = jstNow.toISOString().slice(0, 10);
 
-    // 平日（祝日除く）の 20:00（JST）のみ
+    // 20:00（JST）。今日が訪問日（ZEST CSVで訪問あり。CSVの範囲外なら平日かつ祝日でない日）のときだけ
     if (m !== 0 || h !== 20) return;
-    if (!isJstWeekdayNotHoliday(now)) return;
+    try {
+      if (!isVisitDay(getTodayJstKey(now), await getVisitDayStore()).visitDay) return;
+    } catch (e) {
+      console.error("[VisitAssignReminder] 訪問日の判定に失敗（カレンダーで判定します）:", e);
+      if (!isJstWeekdayNotHoliday(now)) return;
+    }
 
     const key = `${dateStr}-visit-assign`;
     if (sentKeys.has(key)) return;
@@ -2026,6 +2036,6 @@ function scheduleVisitAssignReminder() {
     }
   }, checkInterval);
 
-  console.log("[VisitAssignReminder] 平日20:00の訪問予定割り当てリマインドスケジューラーを開始しました");
+  console.log("[VisitAssignReminder] 訪問日20:00の訪問予定割り当てリマインドスケジューラーを開始しました");
 }
 scheduleVisitAssignReminder();

@@ -1,0 +1,312 @@
+/**
+ * ZEST CSV 自動割当て（プロンプト①のルール再現・照合チェック・プロンプト準備）のユニットテスト
+ */
+import { describe, it, expect } from "vitest";
+import { analyzeZestCsv, cleanPersonName, normalizeTime } from "../shared/zestCsv";
+import { parseAssignmentText, parseNextVisitFields } from "../shared/visitAssignParser";
+import { computeExpectedAssignments, runAssignmentChecks } from "../shared/visitAssignChecks";
+import { fillPromptDates, findVisitAssignPrompts, prepareCsvForAutoAssign } from "./visitAutoAssign";
+
+const utf8 = (s: string) => new TextEncoder().encode(s);
+const TODAY = "2026-12-08";
+const TARGET = "2026-12-09";
+
+// 実際の ZEST エクスポート（events_YYYYMMDD-YYYYMMDD_事業所名.csv）と同じ54列・全セル引用符・UTF-8 BOM
+const ZEST_HEADER_NAMES = [
+  "ID", "予定種別", "タイトル", "職員ロック", "日時固定", "キャンセル", "キャンセル理由", "利用者（姓）", "利用者（名）", "利用者ID",
+  "利用者番号", "サービス", "サービスID", "サービス提供時間", "予備時間（前）", "予備時間（後）", "職種", "同行職員1の職種", "同行職員2の職種",
+  "性別", "日付", "開始時刻", "終了時刻", "開始可能時間帯（From）", "開始可能時間帯（To）", "看護オプション", "処置オプション",
+  "サービスプラン内容", "予定メモ", "必読チェック", "担当職員（姓）", "担当職員（名）", "担当職員ID", "同行職員1（姓）", "同行職員1（名）",
+  "同行職員1ID", "同行職員1加算なしチェック", "同行職員2（姓）", "同行職員2（名）", "同行職員2ID", "同行職員2加算なしチェック", "会議URL",
+  "場所", "非公開予定", "所要時間", "参加者（姓）", "参加者（名）", "参加者ID", "地域連携機関", "地域連携者（姓）", "地域連携者（名）",
+  "対象職員（姓）", "対象職員（名）", "対象職員ID",
+];
+const quote = (cells: string[]) => cells.map((c) => `"${c.replace(/"/g, '""')}"`).join(",");
+const HEADER = quote(ZEST_HEADER_NAMES);
+let seq = 0;
+function row(cols: {
+  date: string; start: string; end?: string; pl?: string; pf?: string; pid?: string; sl?: string; sf?: string;
+  cl?: string; cf?: string; cancel?: string; general?: string;
+}) {
+  const general = cols.general != null;
+  const v: Record<string, string> = {
+    ID: `ev${++seq}`,
+    予定種別: general ? "一般予定" : "サービスプラン予定",
+    タイトル: cols.general ?? "",
+    職員ロック: "FALSE",
+    日時固定: "FALSE",
+    キャンセル: general ? "" : (cols.cancel ?? "FALSE"),
+    "利用者（姓）": cols.pl ?? "",
+    "利用者（名）": cols.pf ?? "",
+    利用者ID: general ? "" : (cols.pid ?? `p-${cols.pl ?? ""}${cols.pf ?? ""}`),
+    サービス: general ? "" : "精神科訪問看護",
+    日付: cols.date,
+    開始時刻: cols.start,
+    終了時刻: cols.end ?? "",
+    必読チェック: "FALSE",
+    "担当職員（姓）": general ? "" : (cols.sl ?? ""),
+    "担当職員（名）": general ? "" : (cols.sf ?? ""),
+    "同行職員1（姓）": cols.cl ?? "",
+    "同行職員1（名）": cols.cf ?? "",
+    非公開予定: general ? "公開" : "",
+    "参加者（姓）": general ? (cols.sl ?? "") : "",
+    "参加者（名）": general ? (cols.sf ?? "") : "",
+  };
+  return quote(ZEST_HEADER_NAMES.map((h) => v[h] ?? ""));
+}
+
+/** 対象日 12/9 の典型的なCSV */
+const SAMPLE = [
+  HEADER,
+  // 森本：田中(9:00) → 次回は12/11 西原担当（担当者不問）
+  row({ date: TARGET, start: "09:00", end: "10:00", pl: "🐶田中", pf: "花子", sl: "森本", sf: "智保" }),
+  // 森本：佐藤 同日2回（11:00, 15:00）→ 1回目の次回は同日15:00
+  row({ date: TARGET, start: "11:00", end: "12:00", pl: "佐藤", pf: "太郎", sl: "森本", sf: "智保" }),
+  row({ date: TARGET, start: "15:00", end: "16:00", pl: "佐藤", pf: "太郎", sl: "森本", sf: "智保" }),
+  // 西原：鈴木 同行に森本 → 森本のリストにも入る。次回は 12/10 がキャンセル → 12/16
+  row({ date: TARGET, start: "13:00", end: "14:00", pl: "鈴木", pf: "一郎", sl: "西原", sf: "ゆかり", cl: "森本", cf: "智保" }),
+  // キャンセル行：対象外
+  row({ date: TARGET, start: "16:30", end: "17:00", pl: "高橋", pf: "誠一", sl: "西原", sf: "ゆかり", cancel: "TRUE" }),
+  // 一般予定（利用者なし）
+  row({ date: TARGET, start: "17:00", end: "18:00", general: "会議", sl: "西原", sf: "ゆかり" }),
+  row({ date: "2026-12-10", start: "10:00", end: "11:00", pl: "鈴木", pf: "一郎", sl: "西原", sf: "ゆかり", cancel: "True" }),
+  row({ date: "2026-12-11", start: "09:30", end: "10:30", pl: "🐶田中", pf: "花子", sl: "西原", sf: "ゆかり" }),
+  row({ date: "2026-12-16", start: "14:00", end: "15:00", pl: "鈴木", pf: "一郎", sl: "森本", sf: "智保" }),
+  // 佐藤の2回目以降の予定なし → 2回目の次回は「未定」
+].join("\r\n");
+const SAMPLE_BYTES = new Uint8Array([0xef, 0xbb, 0xbf, ...utf8(SAMPLE)]);
+
+const CORRECT_ANSWER = `【森本智保】
+［田中花子］次回訪問日時12月11日9時30分
+［佐藤太郎］次回訪問日時12月9日15時00分
+［鈴木一郎］次回訪問日時12月16日14時00分
+［佐藤太郎］次回訪問日時未定
+
+【西原ゆかり】
+［鈴木一郎］次回訪問日時12月16日14時00分`;
+
+describe("名前・時刻の正規化", () => {
+  it.each([
+    ["🐶田中", "田中"],
+    ["🥕 佐藤 太郎", "佐藤太郎"],
+    ["🔔鈴木🐞", "鈴木"],
+    ["❤️高橋", "高橋"],
+    ["ﾔﾏﾀﾞ", "ヤマダ"],
+    ["佐々木", "佐々木"],
+    ["小野ー", "小野ー"],
+  ])("cleanPersonName(%s) = %s", (input, expected) => {
+    expect(cleanPersonName(input)).toBe(expected);
+  });
+
+  it.each([["9:00", "09:00"], ["09:30:00", "09:30"], ["１４：０５", "14:05"], ["", ""], ["25:00", ""]])(
+    "normalizeTime(%s) = %s",
+    (input, expected) => expect(normalizeTime(input)).toBe(expected),
+  );
+});
+
+describe("analyzeZestCsv（ZEST列あり）", () => {
+  it("有効な訪問（利用者あり・キャンセル以外）だけを日付別に数える", () => {
+    const { analysis } = analyzeZestCsv(SAMPLE_BYTES, { todayKey: TODAY });
+    expect(analysis.encoding).toBe("utf-8-bom");
+    expect(analysis.dateColumn.headerName).toBe("日付");
+    expect(analysis.missingColumns).toEqual([]);
+    expect(analysis.cancelledCount).toBe(2);
+    expect(analysis.generalEventCount).toBe(1);
+    expect(analysis.dates.find((d) => d.date === TARGET)?.count).toBe(4);
+    expect(analysis.dates.find((d) => d.date === "2026-12-10")?.count).toBe(0);
+    expect(analysis.suggestedDate).toBe(TARGET);
+  });
+
+  it("会議だけの日は対象日にしない", () => {
+    const csv = [
+      HEADER,
+      row({ date: "2026-12-12", start: "10:00", general: "会議", sl: "森本", sf: "智保" }),
+      row({ date: "2026-12-14", start: "9:00", pl: "田中", pf: "花子", sl: "森本", sf: "智保" }),
+    ].join("\n");
+    expect(analyzeZestCsv(utf8(csv), { todayKey: "2026-12-11" }).analysis.suggestedDate).toBe("2026-12-14");
+  });
+
+  it("担当職員が空欄の訪問を日付ごとに数える", () => {
+    const csv = [HEADER, row({ date: TARGET, start: "9:00", pl: "田中", pf: "花子" })].join("\n");
+    expect(analyzeZestCsv(utf8(csv), { todayKey: TODAY }).analysis.dates[0].unassignedCount).toBe(1);
+  });
+});
+
+describe("computeExpectedAssignments（プロンプト①のルール）", () => {
+  const prepared = prepareCsvForAutoAssign(SAMPLE_BYTES, TODAY, TARGET);
+  const expected = computeExpectedAssignments(prepared.visits, TARGET);
+
+  it("担当＋同行で職員別に並べ、開始時刻順・担当者不問で次回を探す", () => {
+    const byStaff = Object.fromEntries(
+      expected.assignments.map((a) => [a.staffName, a.visits.map((v) => [v.patientName, v.nextVisitDate, v.nextVisitTime])]),
+    );
+    expect(byStaff).toEqual({
+      森本智保: [
+        ["田中花子", "2026-12-11", "09:30"], // 次回は別職員（西原）の予定
+        ["佐藤太郎", TARGET, "15:00"], // 同日2回目の開始時刻
+        ["鈴木一郎", "2026-12-16", "14:00"], // 同行。12/10はキャンセルなので飛ばす
+        ["佐藤太郎", "", "unspecified"], // 以降の予定なし → 未定
+      ],
+      西原ゆかり: [["鈴木一郎", "2026-12-16", "14:00"]],
+    });
+    expect(expected.unassignedOnTarget).toEqual([]);
+  });
+
+  it("正しい回答なら問題0件", () => {
+    const parsed = parseAssignmentText(CORRECT_ANSWER, TARGET);
+    const problems = runAssignmentChecks({
+      targetDate: TARGET,
+      expected,
+      aiAssignments: parsed.assignments,
+      unparsedLines: parsed.unparsedLines,
+      answerTexts: [{ label: "①", text: CORRECT_ANSWER }, { label: "②", text: CORRECT_ANSWER }],
+      matchStats: { totalUsers: 2, totalVisits: 5, unmatchedUsers: 0, unmatchedPatients: 0 },
+      unmatchedUserNames: [],
+      unmatchedPatientNames: [],
+    });
+    expect(problems).toEqual([]);
+  });
+
+  const check = (answer: string, extra: Partial<Parameters<typeof runAssignmentChecks>[0]> = {}) => {
+    const parsed = parseAssignmentText(answer, TARGET);
+    return runAssignmentChecks({
+      targetDate: TARGET,
+      expected,
+      aiAssignments: parsed.assignments,
+      unparsedLines: parsed.unparsedLines,
+      answerTexts: [{ label: "②", text: answer }],
+      matchStats: { totalUsers: 0, totalVisits: 0, unmatchedUsers: 0, unmatchedPatients: 0 },
+      unmatchedUserNames: [],
+      unmatchedPatientNames: [],
+      ...extra,
+    }).map((p) => p.kind);
+  };
+
+  it("終了時刻を次回にしていたら next_visit_mismatch", () => {
+    expect(check(CORRECT_ANSWER.replace("12月11日9時30分", "12月11日10時30分"))).toEqual(["next_visit_mismatch"]);
+  });
+
+  it("キャンセル予定を次回にしていたら next_visit_mismatch", () => {
+    expect(check(CORRECT_ANSWER.replace(/12月16日14時00分/g, "12月10日10時00分"))).toEqual([
+      "next_visit_mismatch",
+      "next_visit_mismatch",
+    ]);
+  });
+
+  it("同行の抜け・余分な利用者・順番違いを検出", () => {
+    const missingCompanion = CORRECT_ANSWER.replace("［鈴木一郎］次回訪問日時12月16日14時00分\n［佐藤太郎］次回訪問日時未定", "［佐藤太郎］次回訪問日時未定");
+    expect(check(missingCompanion)).toEqual(["missing_visit"]);
+    expect(check(CORRECT_ANSWER + "\n［高橋誠一］次回訪問日時12月20日9時00分")).toEqual(["extra_visit"]);
+    const swapped = CORRECT_ANSWER.replace(
+      "［田中花子］次回訪問日時12月11日9時30分\n［佐藤太郎］次回訪問日時12月9日15時00分",
+      "［佐藤太郎］次回訪問日時12月9日15時00分\n［田中花子］次回訪問日時12月11日9時30分",
+    );
+    expect(check(swapped)).toEqual(["order_mismatch"]);
+  });
+
+  it("職員の抜け・CSVにない職員を検出", () => {
+    const onlyMorimoto = CORRECT_ANSWER.split("\n\n")[0];
+    expect(check(onlyMorimoto)).toEqual(["missing_staff"]);
+    expect(check(CORRECT_ANSWER + "\n\n【山田花子】\n［田中花子］次回訪問日時12月11日9時30分")).toEqual(["extra_staff"]);
+  });
+
+  it("回答に「未割当て」があれば止める（①②どちらでも）", () => {
+    expect(check(CORRECT_ANSWER, { answerTexts: [{ label: "①", text: "【未割当て】\n［田中花子］…" }] })).toEqual([
+      "ai_mentions_unassigned",
+    ]);
+  });
+
+  it("プレビューの未マッチがあれば止める", () => {
+    expect(check(CORRECT_ANSWER, { unmatchedUserNames: ["西原ゆかり"], unmatchedPatientNames: ["田中花子（森本智保）"] })).toEqual([
+      "unmatched_user",
+      "unmatched_patient",
+    ]);
+  });
+
+  it("解析できない行・空の回答を検出", () => {
+    expect(check(CORRECT_ANSWER.replace("［佐藤太郎］次回訪問日時未定", "［佐藤太郎］次回は相談"))).toEqual(["unparsed_line"]);
+    expect(check("承知しました。")).toContain("ai_empty");
+  });
+
+  it("ZESTで担当職員が未設定の訪問があれば止める", () => {
+    const csv = SAMPLE + "\r\n" + row({ date: TARGET, start: "10:00", pl: "山本", pf: "次郎" });
+    const p = prepareCsvForAutoAssign(utf8(csv), TODAY, TARGET);
+    const e = computeExpectedAssignments(p.visits, TARGET);
+    expect(e.unassignedOnTarget.map((v) => v.patientName)).toEqual(["山本次郎"]);
+  });
+});
+
+describe("担当職員・利用者IDの扱い", () => {
+  it("次回訪問の検索には担当職員が未設定（担当未定）の予定も含める", () => {
+    const csv = [
+      HEADER,
+      row({ date: TARGET, start: "09:00", pl: "🔔山本", pf: "次郎", sl: "森本", sf: "智保" }),
+      row({ date: "2026-12-10", start: "13:00", pl: "🔔山本", pf: "次郎" }), // 担当未定
+      row({ date: "2026-12-11", start: "10:00", pl: "🔔山本", pf: "次郎", sl: "西原", sf: "ゆかり" }),
+    ].join("\n");
+    const e = computeExpectedAssignments(prepareCsvForAutoAssign(utf8(csv), TODAY, TARGET).visits, TARGET);
+    expect(e.assignments[0].visits[0]).toMatchObject({ nextVisitDate: "2026-12-10", nextVisitTime: "13:00", nextIsUnassigned: true });
+    expect(e.unassignedOnTarget).toEqual([]);
+  });
+
+  it("同姓同名でも利用者IDが違えば別の利用者として次回を探す", () => {
+    const csv = [
+      HEADER,
+      row({ date: TARGET, start: "09:00", pl: "🐞中村", pf: "和子", pid: "A", sl: "森本", sf: "智保" }),
+      row({ date: "2026-12-10", start: "09:00", pl: "🥕中村", pf: "和子", pid: "B", sl: "西原", sf: "ゆかり" }),
+      row({ date: "2026-12-14", start: "11:00", pl: "🐞中村", pf: "和子", pid: "A", sl: "西原", sf: "ゆかり" }),
+    ].join("\n");
+    const e = computeExpectedAssignments(prepareCsvForAutoAssign(utf8(csv), TODAY, TARGET).visits, TARGET);
+    expect(e.assignments[0].visits[0]).toMatchObject({ patientName: "中村和子", nextVisitDate: "2026-12-14", nextVisitTime: "11:00" });
+  });
+});
+
+describe("parseNextVisitFields の年補完", () => {
+  it("12月の対象日で1月の次回は翌年", () => {
+    expect(parseNextVisitFields("［田中花子］次回訪問日時1月5日9時00分", "2026-12-28").nextVisitDate).toBe("2027-01-05");
+    expect(parseNextVisitFields("［田中花子］次回訪問日時12月30日9時00分", "2026-12-28").nextVisitDate).toBe("2026-12-30");
+  });
+});
+
+describe("prepareCsvForAutoAssign", () => {
+  it("Geminiに渡すCSVは必要な列・対象日以降・キャンセル/一般予定なし", () => {
+    const p = prepareCsvForAutoAssign(utf8(SAMPLE), TODAY, TARGET);
+    const lines = p.sourceCsv.split("\n");
+    expect(lines[0]).toBe("日付,開始時刻,終了時刻,利用者（姓）,利用者（名）,担当職員（姓）,担当職員（名）,同行職員1（姓）,同行職員1（名）,キャンセル");
+    expect(p.sourceRowCount).toBe(6);
+    expect(p.sourceCsv).not.toContain("TRUE");
+    expect(p.sourceCsv).not.toContain("True");
+    expect(lines[1]).toBe("2026-12-09,09:00,10:00,🐶田中,花子,森本,智保,,,FALSE");
+  });
+
+  it("列が足りないCSV・訪問のない対象日はエラー", () => {
+    expect(() => prepareCsvForAutoAssign(utf8("日付,利用者\n2026/12/09,田中\n"), TODAY, TARGET)).toThrow(/必要な列/);
+    expect(() => prepareCsvForAutoAssign(utf8(SAMPLE), TODAY, "2026-12-12")).toThrow(/訪問がありません/);
+    expect(() => prepareCsvForAutoAssign(utf8(SAMPLE), TODAY, TODAY)).toThrow(/明日以降/);
+  });
+});
+
+describe("プロンプト準備", () => {
+  it("①の「基準とする日付」に今日と対象日を書き込む", () => {
+    const body = "# 基準とする日付\n・今日の日付：【2026年月日】\n・明日の日付（対象日）：【2026年月日】\n※CSV内の…";
+    const filled = fillPromptDates(body, TODAY, "2026-12-12");
+    expect(filled).toContain("・今日の日付：【2026年12月8日】");
+    expect(filled).toContain("・明日の日付（対象日）：【2026年12月12日】（CSVの日付列では 2026-12-12）");
+    expect(filled).toContain("※CSV内の…");
+  });
+
+  it("日付行がないプロンプトには先頭に追記する", () => {
+    expect(fillPromptDates("出力してください", TODAY, TARGET)).toMatch(/^# 基準とする日付（システム指定）/);
+  });
+
+  it("タイトルで①②を見つける", () => {
+    const base = { body: "", sortOrder: 0, updatedAt: null };
+    const r = findVisitAssignPrompts([
+      { ...base, id: 1, title: "議事録まとめ" },
+      { ...base, id: 2, title: "②スケジュール割り当て（ダブルチェック）" },
+      { ...base, id: 3, title: "①スケジュール割り当て" },
+    ]);
+    expect([r.prompt1.id, r.prompt2.id]).toEqual([3, 2]);
+    expect(() => findVisitAssignPrompts([{ ...base, id: 1, title: "①スケジュール割り当て" }])).toThrow(/②/);
+  });
+});

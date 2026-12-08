@@ -1953,63 +1953,15 @@ export type UncheckedOutStaff = {
   clockInAt: number;
 };
 
-function getNthMonday(year: number, monthIndex: number, n: number): number {
-  const first = new Date(year, monthIndex, 1);
-  const firstDow = first.getDay();
-  const firstMonday = 1 + ((1 - firstDow + 7) % 7);
-  return firstMonday + (n - 1) * 7;
-}
-
-/** 日本の祝日判定（固定日・ハッピーマンデー・春分秋分・振替休日・国民の休日） */
-export function isJapaneseHoliday(year: number, month: number, day: number): boolean {
-  const key = (m: number, d: number) => `${m}-${d}`;
-  const holidays = new Set<string>();
-
-  const add = (m: number, d: number) => {
-    if (d >= 1 && d <= 31) holidays.add(key(m, d));
-  };
-
-  add(1, 1); // 元日
-  add(1, getNthMonday(year, 0, 2)); // 成人の日
-  add(2, 11); // 建国記念の日
-  add(2, 23); // 天皇誕生日
-  const vernal = Math.floor(20.8431 + 0.242194 * (year - 1980) - Math.floor((year - 1980) / 4));
-  add(3, vernal); // 春分の日
-  add(4, 29); // 昭和の日
-  add(5, 3); // 憲法記念日
-  add(5, 4); // みどりの日
-  add(5, 5); // こどもの日
-  add(7, getNthMonday(year, 6, 3)); // 海の日
-  add(8, 11); // 山の日
-  add(9, getNthMonday(year, 8, 3)); // 敬老の日
-  const autumnal = Math.floor(23.2488 + 0.242194 * (year - 1980) - Math.floor((year - 1980) / 4));
-  add(9, autumnal); // 秋分の日
-  add(10, getNthMonday(year, 9, 2)); // スポーツの日
-  add(11, 3); // 文化の日
-  add(11, 23); // 勤労感謝の日
-
-  // 振替休日（日曜祝日の翌月曜）
-  for (const h of [...holidays]) {
-    const [mStr, dStr] = h.split("-");
-    const m = Number(mStr);
-    const d = Number(dStr);
-    if (new Date(year, m - 1, d).getDay() === 0) {
-      add(m, d + 1);
-    }
-  }
-
-  // 国民の休日（祝日に挟まれた平日）
-  for (let m = 1; m <= 12; m++) {
-    const daysInMonth = new Date(year, m, 0).getDate();
-    for (let d = 2; d < daysInMonth; d++) {
-      if (!holidays.has(key(m, d)) && holidays.has(key(m, d - 1)) && holidays.has(key(m, d + 1))) {
-        holidays.add(key(m, d));
-      }
-    }
-  }
-
-  return holidays.has(key(month, day));
-}
+// 祝日判定は shared/japaneseHolidays.ts に移設（画面・サーバー共通）。既存の import 先を保つため再エクスポート
+import { isJapaneseHoliday } from "../shared/japaneseHolidays";
+export { isJapaneseHoliday };
+import {
+  mergeVisitDays,
+  parseVisitDayStore,
+  VISIT_DAYS_SETTING_KEY,
+  type VisitDayStore,
+} from "../shared/visitDays";
 
 function getJstParts(now: Date): {
   year: number;
@@ -2109,6 +2061,17 @@ export function getNextBusinessDayJst(now: Date = new Date()): string {
   const month = cursor.getUTCMonth() + 1;
   const day = cursor.getUTCDate();
   return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+/** ZEST CSV から保存した日付別の訪問件数を読む（なければ null） */
+export async function getVisitDayStore(): Promise<VisitDayStore | null> {
+  return parseVisitDayStore(await getSetting(VISIT_DAYS_SETTING_KEY, ""));
+}
+
+/** ZEST CSV の日付別件数を保存済みデータに重ねて保存する */
+export async function saveVisitDaysFromCsv(dates: Array<{ date: string; count: number }>, todayKey: string): Promise<void> {
+  const merged = mergeVisitDays(await getVisitDayStore(), dates, todayKey);
+  await setSetting(VISIT_DAYS_SETTING_KEY, JSON.stringify(merged));
 }
 
 /** 指定日（YYYY-MM-DD）の訪問予定割り当てが1件以上あるか */

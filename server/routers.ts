@@ -1510,7 +1510,23 @@ import {
   getScheduleNotesByIds,
   upsertScheduleNote,
   deleteScheduleNote,
+  isJapaneseHoliday,
+  getVisitDayStore,
+  saveVisitDaysFromCsv,
 } from "./db";
+import { getNextVisitDay } from "../shared/visitDays";
+import { analyzeZestCsv, ZestCsvError } from "../shared/zestCsv";
+import { parseAssignmentText, matchAssignments } from "../shared/visitAssignParser";
+import { computeExpectedAssignments, runAssignmentChecks } from "../shared/visitAssignChecks";
+import {
+  buildSourceMessage,
+  callGemini,
+  fillPromptDates,
+  findVisitAssignPrompts,
+  prepareCsvForAutoAssign,
+  VISIT_ASSIGN_MODEL,
+} from "./visitAutoAssign";
+import { getTodayJstKey } from "../shared/patientTaskFilter";
 import { eq } from "drizzle-orm";
 import { users } from "../drizzle/schema";
 import { broadcastEvent } from "./_core/sse";
@@ -3493,6 +3509,151 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
 
   // ========== 訪問予定一括割り当て（管理者+特級管理者専用） ===========
   dailyVisitAssignments: router({
+    /**
+     * ZEST訪問予定CSVを読み込み、日付別の訪問件数と対象日（初期値）を返す。
+     * 対象日 = 今日より後で訪問が1件以上ある最初の日（土日祝でも訪問があれば対象）。
+     * Gemini は呼ばない。
+     */
+    /** 次の訪問日（CSVで保存した訪問日を優先し、範囲外はカレンダーの営業日） */
+    nextVisitDay: protectedProcedure.query(async () => {
+      const todayKey = getTodayJstKey();
+      return { todayKey, ...getNextVisitDay(todayKey, await getVisitDayStore()) };
+    }),
+
+    prepareFromCsv: protectedProcedure
+      .input(z.object({
+        /** CSVファイルのバイト列（base64） */
+        csvBase64: z.string().min(1).max(14_000_000),
+        fileName: z.string().max(255).optional(),
+      }))
+      .mutation(async ({ ctx, input }) => {
+        if (ctx.user.role !== "admin" && ctx.user.role !== "super_admin") {
+          throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
+        }
+        const bytes = new Uint8Array(Buffer.from(input.csvBase64, "base64"));
+        const todayKey = getTodayJstKey();
+        try {
+          const { analysis } = analyzeZestCsv(bytes, { todayKey, isHoliday: isJapaneseHoliday });
+          // ZESTの列が揃っている（＝有効な訪問だけを数えている）ときだけ、訪問日として保存（20:00リマインド・対象日の初期値に使う）
+          if (analysis.missingColumns.length === 0) {
+            await saveVisitDaysFromCsv(analysis.dates, todayKey).catch((e) =>
+              console.error("[VisitAssign] 訪問日の保存に失敗:", e)
+            );
+          }
+          console.log(
+            `[VisitAssign] prepareFromCsv ${input.fileName ?? ""}: ${analysis.encoding} rows=${analysis.rowCount} ` +
+            `skipped=${analysis.skippedRowCount} past=${analysis.pastRowCount} suggested=${analysis.suggestedDate}`
+          );
+          return { todayKey, ...analysis };
+        } catch (e) {
+          if (e instanceof ZestCsvError) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: e.message });
+          }
+          throw e;
+        }
+      }),
+
+    /**
+     * 自動割当て ステップ1：CSVをソースにして共有プロンプト①を Gemini で実行
+     */
+    autoAssignStep1: protectedProcedure
+      .input(z.object({
+        csvBase64: z.string().min(1).max(14_000_000),
+        targetDate: z.string().length(10),
+      }))
+      .mutation(async ({ ctx, input }) => {
+        if (ctx.user.role !== "admin" && ctx.user.role !== "super_admin") {
+          throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
+        }
+        try {
+          const todayKey = getTodayJstKey();
+          const prepared = prepareCsvForAutoAssign(
+            new Uint8Array(Buffer.from(input.csvBase64, "base64")), todayKey, input.targetDate,
+          );
+          const { prompt1, prompt2 } = findVisitAssignPrompts(await getSharedPrompts());
+          const startedAt = Date.now();
+          const answer1 = await callGemini([
+            { role: "user", text: buildSourceMessage(prepared.sourceCsv, fillPromptDates(prompt1.body, todayKey, input.targetDate)) },
+          ]);
+          console.log(`[VisitAutoAssign] step1 ${input.targetDate} rows=${prepared.sourceRowCount} model=${VISIT_ASSIGN_MODEL} ${Date.now() - startedAt}ms`);
+          return {
+            answer1,
+            prompt1Title: prompt1.title,
+            prompt2Title: prompt2.title,
+            sourceRowCount: prepared.sourceRowCount,
+            model: VISIT_ASSIGN_MODEL,
+          };
+        } catch (e) {
+          if (e instanceof ZestCsvError) throw new TRPCError({ code: "BAD_REQUEST", message: e.message });
+          throw e;
+        }
+      }),
+
+    /**
+     * 自動割当て ステップ2：①の回答に続けて共有プロンプト②（ダブルチェック）を実行し、
+     * 解析・マスタ照合・CSVとの機械照合まで行う。保存はしない（問題0件なら画面側が bulkAssign を呼ぶ）
+     */
+    autoAssignStep2: protectedProcedure
+      .input(z.object({
+        csvBase64: z.string().min(1).max(14_000_000),
+        targetDate: z.string().length(10),
+        answer1: z.string().min(1).max(100_000),
+      }))
+      .mutation(async ({ ctx, input }) => {
+        if (ctx.user.role !== "admin" && ctx.user.role !== "super_admin") {
+          throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
+        }
+        try {
+          const todayKey = getTodayJstKey();
+          const prepared = prepareCsvForAutoAssign(
+            new Uint8Array(Buffer.from(input.csvBase64, "base64")), todayKey, input.targetDate,
+          );
+          const { prompt1, prompt2 } = findVisitAssignPrompts(await getSharedPrompts());
+          const startedAt = Date.now();
+          const answer2 = await callGemini([
+            { role: "user", text: buildSourceMessage(prepared.sourceCsv, fillPromptDates(prompt1.body, todayKey, input.targetDate)) },
+            { role: "model", text: input.answer1 },
+            { role: "user", text: prompt2.body },
+          ]);
+
+          const parsed = parseAssignmentText(answer2, input.targetDate);
+          const [staff, patients] = await Promise.all([getAllStaff(), getAllPatientsIncludingInactive()]);
+          const preview = matchAssignments(parsed.assignments, staff, patients);
+          const expected = computeExpectedAssignments(prepared.visits, input.targetDate);
+          const problems = runAssignmentChecks({
+            targetDate: input.targetDate,
+            expected,
+            aiAssignments: parsed.assignments,
+            unparsedLines: parsed.unparsedLines,
+            answerTexts: [
+              { label: "①", text: input.answer1 },
+              { label: "②", text: answer2 },
+            ],
+            matchStats: preview.stats,
+            unmatchedUserNames: preview.assignments.filter((a) => !a.matched).map((a) => a.userName),
+            unmatchedPatientNames: preview.assignments.flatMap((a) =>
+              a.visits.filter((v) => !v.matched).map((v) => `${v.patientName}（${a.userName}）`),
+            ),
+          });
+          console.log(
+            `[VisitAutoAssign] step2 ${input.targetDate} staff=${preview.stats.totalUsers} visits=${preview.stats.totalVisits} ` +
+            `problems=${problems.length} ${Date.now() - startedAt}ms`
+          );
+          return {
+            answer2,
+            preview,
+            problems,
+            expectedStats: {
+              staffCount: expected.assignments.length,
+              visitCount: expected.assignments.reduce((n, a) => n + a.visits.length, 0),
+            },
+          };
+        } catch (e) {
+          if (e instanceof ZestCsvError) throw new TRPCError({ code: "BAD_REQUEST", message: e.message });
+          throw e;
+        }
+      }),
+
     /**
      * テキストを解析して各職員の訪問予定をプレビュー
      * 入力フォーマット例:
