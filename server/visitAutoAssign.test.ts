@@ -6,7 +6,22 @@ import { analyzeZestCsv, cleanPersonName, normalizeTime } from "../shared/zestCs
 import { parseAssignmentText, parseNextVisitFields } from "../shared/visitAssignParser";
 import { annotateVisitRoles, computeExpectedAssignments, runAssignmentChecks } from "../shared/visitAssignChecks";
 import { compareAssignments, formatCountWithRoles, rowsToAssignments } from "../shared/visitAssignCompare";
-import { fillPromptDates, findVisitAssignPrompts, prepareCsvForAutoAssign } from "./visitAutoAssign";
+import {
+  evaluateAutoAssignAnswer,
+  fillPromptDates,
+  finalizeAutoAssign,
+  findVisitAssignPrompts,
+  prepareCsvForAutoAssign,
+  type AssignPayload,
+} from "./visitAutoAssign";
+import {
+  appendRunLog,
+  decideAutoAssign,
+  describeRunOutcome,
+  parseAutoConfirm,
+  parseRunLog,
+  type RunLogEntry,
+} from "../shared/visitAutoAssignRun";
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
 const TODAY = "2026-12-08";
@@ -406,5 +421,98 @@ describe("担当／同行の内訳", () => {
     const r = compareAssignments(auto, manual);
     expect(r.diffs).toEqual([]);
     expect(formatCountWithRoles(r.matchedVisits, r.matchedByRole)).toBe("64件（担当55＋同行9）");
+  });
+});
+
+describe("自動確定（本番運用）", () => {
+  // CORRECT_ANSWER に出てくる職員・利用者をダッシュボードに登録済みとする
+  const STAFF = [
+    { id: 1, name: "森本智保" },
+    { id: 2, name: "西原ゆかり" },
+  ];
+  const PATIENTS = ["田中花子", "佐藤太郎", "鈴木一郎", "山本次郎"].map((name, i) => ({ id: 100 + i, name, team: "A", active: 1 }));
+  const NOW = new Date("2026-12-08T11:00:00Z");
+
+  const run = async (csvBytes: Uint8Array, autoConfirm: boolean) => {
+    const prepared = prepareCsvForAutoAssign(csvBytes, TODAY, TARGET);
+    const ev = evaluateAutoAssignAnswer({
+      prepared, targetDate: TARGET, answer1: CORRECT_ANSWER, answer2: CORRECT_ANSWER, staff: STAFF, patients: PATIENTS,
+    });
+    const calls: AssignPayload[] = [];
+    const out = await finalizeAutoAssign({
+      targetDate: TARGET,
+      autoConfirm,
+      problems: ev.problems,
+      preview: ev.preview,
+      now: NOW,
+      ranBy: "管理者",
+      assign: async (payload) => {
+        calls.push(payload);
+        return { insertedCount: payload.assignments.reduce((n, a) => n + a.visits.length, 0), userCount: payload.assignments.length };
+      },
+    });
+    return { ...out, calls, problems: ev.problems };
+  };
+
+  it("オンで問題0件 → 確定される（保存処理が呼ばれ、記録は「確定」）", async () => {
+    const r = await run(SAMPLE_BYTES, true);
+    expect(r.problems).toEqual([]);
+    expect(r.decision).toBe("confirm");
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0].date).toBe(TARGET);
+    expect(r.calls[0].assignments.map((a) => [a.userId, a.visits.length])).toEqual([[1, 4], [2, 1]]);
+    expect(r.result).toEqual({ insertedCount: 5, userCount: 2 });
+    expect(r.logEntry).toMatchObject({
+      date: TARGET, outcome: "confirmed", autoConfirm: true, staffCount: 2, visitCount: 5, insertedCount: 5, problemCount: 0, reasons: [],
+    });
+    expect(describeRunOutcome(r.logEntry)).toBe("確定しました（2名・5件）");
+  });
+
+  it("オンで未割当あり → 止まる（保存処理は呼ばれず、理由が記録に残る）", async () => {
+    // 対象日に担当職員が空欄の訪問を追加
+    const csv = SAMPLE + "\r\n" + row({ date: TARGET, start: "10:00", pl: "山本", pf: "次郎" });
+    const r = await run(utf8(csv), true);
+    expect(r.problems.map((p) => p.kind)).toEqual(["csv_unassigned"]);
+    expect(r.decision).toBe("stop");
+    expect(r.calls).toHaveLength(0);
+    expect(r.result).toBeNull();
+    expect(r.logEntry).toMatchObject({ outcome: "stopped", autoConfirm: true, problemCount: 1 });
+    expect(r.logEntry.reasons).toEqual([{ kind: "csv_unassigned", label: "ZESTで担当職員が未設定", count: 1 }]);
+    // 記録には利用者の氏名を残さない
+    expect(JSON.stringify(r.logEntry)).not.toContain("山本");
+    expect(describeRunOutcome(r.logEntry)).toBe("止めました：ZESTで担当職員が未設定1件");
+  });
+
+  it("オンでも同行職員2・CSVとの差があれば止まる／オフなら問題0件でも確定しない", async () => {
+    const c2 = SAMPLE + "\r\n" + row({ date: TARGET, start: "18:00", pl: "山本", pf: "次郎", sl: "森本", sf: "智保", c2l: "西原", c2f: "ゆかり" });
+    const r1 = await run(utf8(c2), true);
+    expect(r1.decision).toBe("stop");
+    expect(r1.calls).toHaveLength(0);
+    expect(r1.problems.map((p) => p.kind)).toContain("csv_companion2");
+
+    const r2 = await run(SAMPLE_BYTES, false);
+    expect(r2.decision).toBe("trial");
+    expect(r2.calls).toHaveLength(0);
+    expect(r2.logEntry.outcome).toBe("trial");
+  });
+
+  it("設定の初期値はオン、明示的に false を保存したときだけオフ", () => {
+    expect(parseAutoConfirm(null)).toBe(true);
+    expect(parseAutoConfirm("")).toBe(true);
+    expect(parseAutoConfirm("true")).toBe(true);
+    expect(parseAutoConfirm("false")).toBe(false);
+    expect(decideAutoAssign(true, [])).toBe("confirm");
+    expect(decideAutoAssign(true, [{}])).toBe("stop");
+    expect(decideAutoAssign(false, [])).toBe("trial");
+  });
+
+  it("実行記録は新しい順に最大件数まで残す", () => {
+    const e = (ranAt: string): RunLogEntry => ({
+      date: TARGET, ranAt, outcome: "trial", autoConfirm: false, staffCount: 0, visitCount: 0, problemCount: 0, reasons: [],
+    });
+    let log: RunLogEntry[] = [];
+    for (let i = 0; i < 5; i++) log = appendRunLog(log, e(`2026-12-0${i + 1}T00:00:00Z`), 3);
+    expect(log.map((x) => x.ranAt.slice(0, 10))).toEqual(["2026-12-05", "2026-12-04", "2026-12-03"]);
+    expect(parseRunLog("壊れたJSON")).toEqual([]);
   });
 });

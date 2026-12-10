@@ -23,11 +23,12 @@ import {
   type ComparableAssignment,
   type CompareResult,
 } from "@shared/visitAssignCompare";
+import { describeRunOutcome } from "@shared/visitAutoAssignRun";
 
 const DOW_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
 
-// 試行モードの設定・見比べ記録（この端末のブラウザだけに保存。氏名は保存しない）
-const AUTO_CONFIRM_KEY = "visitAutoAssign.autoConfirm";
+// 試行モードの見比べ記録（この端末のブラウザだけに保存。氏名は保存しない）
+// 「自動確定する」と実行記録はサーバーに保存（全端末共通）
 const TRIAL_HISTORY_KEY = "visitAutoAssign.trialHistory";
 type TrialHistoryEntry = {
   date: string;
@@ -136,17 +137,25 @@ export default function VisitAssignments() {
     comparison?: CompareResult | null;
     comparing?: boolean;
   };
-  // 自動確定：初期値オフ（試行モード）。手作業と数日見比べてからオンにする
-  const [autoConfirm, setAutoConfirmState] = useState<boolean>(() => loadStorage(AUTO_CONFIRM_KEY, false));
-  const setAutoConfirm = (v: boolean) => {
-    setAutoConfirmState(v);
-    saveStorage(AUTO_CONFIRM_KEY, v);
-  };
+  // 自動確定：サーバーに保存（初期値オン）。実際に確定するかはサーバーが設定と問題の件数で判断する
+  const autoSettingsQuery = trpc.dailyVisitAssignments.autoAssignSettings.useQuery();
+  const autoConfirm = autoSettingsQuery.data?.autoConfirm ?? true;
+  const runLog = autoSettingsQuery.data?.runLog ?? [];
+  const setAutoConfirmMutation = trpc.dailyVisitAssignments.setAutoConfirm.useMutation({
+    onSuccess: (data) => {
+      utils.dailyVisitAssignments.autoAssignSettings.setData(undefined, (prev) =>
+        prev ? { ...prev, autoConfirm: data.autoConfirm } : prev,
+      );
+      void utils.dailyVisitAssignments.autoAssignSettings.invalidate();
+      toast.success(data.autoConfirm ? "自動確定をオンにしました（全端末共通）" : "自動確定をオフ（試行モード）にしました（全端末共通）");
+    },
+    onError: (err) => toast.error(`設定を保存できませんでした: ${err.message}`),
+  });
+  const setAutoConfirm = (v: boolean) => setAutoConfirmMutation.mutate({ autoConfirm: v });
   const [trialHistory, setTrialHistory] = useState<TrialHistoryEntry[]>(() => loadStorage(TRIAL_HISTORY_KEY, []));
   const [auto, setAuto] = useState<AutoState | null>(null);
   const step1Mutation = trpc.dailyVisitAssignments.autoAssignStep1.useMutation();
   const step2Mutation = trpc.dailyVisitAssignments.autoAssignStep2.useMutation();
-  const autoAssignMutation = trpc.dailyVisitAssignments.bulkAssign.useMutation();
   const autoRunning = auto?.phase === "step1" || auto?.phase === "step2" || auto?.phase === "assigning";
   const targetDayInCsv = csvSummary?.dates.find((d) => d.date === date && d.count > 0);
 
@@ -162,12 +171,14 @@ export default function VisitAssignments() {
       state = { ...state, phase: "step2", answer1: r1.answer1, prompt1Title: r1.prompt1Title, prompt2Title: r1.prompt2Title, model: r1.model };
       setAuto(state);
 
+      // ②の実行・照合・（自動確定オンで問題0件なら）確定までサーバーで行う
       const r2 = await step2Mutation.mutateAsync({ csvBase64, targetDate, answer1: r1.answer1 });
       state = { ...state, answer2: r2.answer2, problems: r2.problems };
+      void utils.dailyVisitAssignments.autoAssignSettings.invalidate();
 
       // 試行モード：確定せず、手作業の割当てと比較する。
       // 下のプレビューには出さない（誤って「割り当てる」を押して手作業の結果を上書きしないため）
-      if (!autoConfirm) {
+      if (r2.decision === "trial") {
         // 各行にCSV上の役割（担当／同行）を付けて比較する（件数の内訳表示用）
         const autoPreview: ComparableAssignment[] = r2.preview.assignments.map((a, i) => ({
           userId: a.userId,
@@ -181,24 +192,21 @@ export default function VisitAssignments() {
       }
 
       setPreviewData(r2.preview);
-      if (r2.problems.length > 0) {
+      if (r2.decision === "stop" || !r2.result) {
         setAuto({ ...state, phase: "stopped" });
         toast.error(`チェックで ${r2.problems.length} 件の問題が見つかったため、割り当てを止めました`);
         return;
       }
 
-      // 問題0件 → 確定（「訪問割当て」→「OK」に相当）
-      setAuto({ ...state, phase: "assigning" });
-      const assignments = r2.preview.assignments
-        .filter((a) => a.userId !== null)
-        .map((a) => ({ userId: a.userId!, userName: a.userName, visits: a.visits }));
-      const result = await autoAssignMutation.mutateAsync({ date: targetDate, assignments });
+      // 問題0件 → サーバーで確定済み（「訪問割当て」→「OK」に相当）
+      const result = r2.result;
       utils.dailyVisitAssignments.getAllByDate.invalidate({ date: targetDate });
       setAuto({ ...state, phase: "done", result });
       toast.success(`✅ ${targetDate}：${result.userCount}名に合計${result.insertedCount}件を割り当てました`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setAuto({ ...state, phase: "error", error: message });
+      void utils.dailyVisitAssignments.autoAssignSettings.invalidate();
       toast.error(`自動割当てエラー: ${message}`);
     }
   };
@@ -428,7 +436,7 @@ export default function VisitAssignments() {
               type="checkbox"
               className="mt-1"
               checked={autoConfirm}
-              disabled={autoRunning}
+              disabled={autoRunning || autoSettingsQuery.isLoading || setAutoConfirmMutation.isPending}
               onChange={(e) => {
                 if (e.target.checked && !window.confirm("自動確定をオンにします。チェックで問題が0件のときは、確認なしで割り当てを確定（上書き）します。よろしいですか？")) return;
                 setAutoConfirm(e.target.checked);
@@ -438,8 +446,8 @@ export default function VisitAssignments() {
               自動確定する
               <span className="block text-xs text-muted-foreground">
                 {autoConfirm
-                  ? "オン：チェックで問題0件なら確定まで自動で行います（問題があれば止めます）"
-                  : "オフ（試行モード）：確定せず、手作業で割り当てた内容と比べます。数日見比べて一致を確認してからオンにしてください"}
+                  ? "オン：チェックで問題0件なら確定まで自動で行います（問題が1件でもあれば止めます）。設定はサーバーに保存され、全端末共通です"
+                  : "オフ（試行モード）：確定せず、手作業で割り当てた内容と比べます。設定はサーバーに保存され、全端末共通です"}
               </span>
             </span>
           </label>
@@ -607,6 +615,49 @@ export default function VisitAssignments() {
                 </details>
               )}
             </div>
+          )}
+
+          {runLog.length > 0 && (
+            <details className="text-xs border-t pt-3" open>
+              <summary className="cursor-pointer text-muted-foreground">
+                自動割当ての実行記録（直近{runLog.length}回・サーバーに保存）
+              </summary>
+              <div className="overflow-x-auto mt-2">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-muted-foreground text-left">
+                      <th className="py-1 pr-2 font-medium">対象日</th>
+                      <th className="py-1 pr-2 font-medium">結果</th>
+                      <th className="py-1 pr-2 font-medium">実行日時</th>
+                      <th className="py-1 font-medium">実行者</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {runLog.slice(0, 14).map((e) => (
+                      <tr key={e.ranAt} className="border-t border-border align-top">
+                        <td className="py-1 pr-2 whitespace-nowrap">{e.date}</td>
+                        <td
+                          className={`py-1 pr-2 ${
+                            e.outcome === "confirmed"
+                              ? "text-green-700 dark:text-green-400"
+                              : e.outcome === "trial"
+                                ? "text-muted-foreground"
+                                : "text-red-600 dark:text-red-400"
+                          }`}
+                        >
+                          {e.outcome === "confirmed" ? "✅ " : e.outcome === "trial" ? "" : "⛔ "}
+                          {describeRunOutcome(e)}
+                        </td>
+                        <td className="py-1 pr-2 whitespace-nowrap text-muted-foreground">
+                          {new Date(e.ranAt).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                        </td>
+                        <td className="py-1 whitespace-nowrap text-muted-foreground">{e.ranBy ?? ""}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
           )}
 
           {trialHistory.length > 0 && (

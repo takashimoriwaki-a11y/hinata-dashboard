@@ -1955,6 +1955,14 @@ export type UncheckedOutStaff = {
 
 // 祝日判定は shared/japaneseHolidays.ts に移設（画面・サーバー共通）。既存の import 先を保つため再エクスポート
 import { isJapaneseHoliday } from "../shared/japaneseHolidays";
+import {
+  AUTO_CONFIRM_SETTING_KEY,
+  RUN_LOG_SETTING_KEY,
+  appendRunLog,
+  parseAutoConfirm,
+  parseRunLog,
+  type RunLogEntry,
+} from "../shared/visitAutoAssignRun";
 export { isJapaneseHoliday };
 import {
   mergeVisitDays,
@@ -2072,6 +2080,80 @@ export async function getVisitDayStore(): Promise<VisitDayStore | null> {
 export async function saveVisitDaysFromCsv(dates: Array<{ date: string; count: number }>, todayKey: string): Promise<void> {
   const merged = mergeVisitDays(await getVisitDayStore(), dates, todayKey);
   await setSetting(VISIT_DAYS_SETTING_KEY, JSON.stringify(merged));
+}
+
+/** 訪問割当ての「自動確定する」（未設定ならオン） */
+export async function getVisitAutoConfirm(): Promise<boolean> {
+  return parseAutoConfirm(await getSetting(AUTO_CONFIRM_SETTING_KEY, ""));
+}
+
+export async function setVisitAutoConfirm(value: boolean): Promise<void> {
+  await setSetting(AUTO_CONFIRM_SETTING_KEY, value ? "true" : "false");
+}
+
+/** 訪問割当て自動化の実行記録（新しい順） */
+export async function getVisitAutoAssignRunLog(): Promise<RunLogEntry[]> {
+  return parseRunLog(await getSetting(RUN_LOG_SETTING_KEY, ""));
+}
+
+export async function addVisitAutoAssignRunLog(entry: RunLogEntry): Promise<void> {
+  const next = appendRunLog(await getVisitAutoAssignRunLog(), entry);
+  await setSetting(RUN_LOG_SETTING_KEY, JSON.stringify(next));
+}
+
+/**
+ * 指定日の訪問予定を職員ごとに上書き保存する（対象職員の当日分を削除して挿入）。
+ * 画面の「割り当てる」と、自動割当ての確定で共通利用する。
+ */
+export async function replaceDailyVisitAssignments(
+  input: {
+    date: string;
+    assignments: Array<{
+      userId: number;
+      userName: string;
+      visits: Array<{
+        patientId: number | null;
+        patientName: string;
+        team: string | null;
+        nextVisitDate: string;
+        nextVisitTime: string;
+      }>;
+    }>;
+  },
+  assignedBy: { id: number; name: string },
+): Promise<{ insertedCount: number; userCount: number }> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const { dailyVisitAssignments } = await import("../drizzle/schema");
+
+  const userIds = input.assignments.map((a) => a.userId);
+  if (userIds.length > 0) {
+    await db.delete(dailyVisitAssignments).where(
+      and(eq(dailyVisitAssignments.date, input.date), inArray(dailyVisitAssignments.userId, userIds)),
+    );
+  }
+  let insertedCount = 0;
+  for (const assignment of input.assignments) {
+    for (let i = 0; i < assignment.visits.length; i++) {
+      const v = assignment.visits[i];
+      await db.insert(dailyVisitAssignments).values({
+        userId: assignment.userId,
+        userName: assignment.userName,
+        date: input.date,
+        slotIndex: i,
+        patientId: v.patientId,
+        patientName: v.patientName,
+        team: v.team,
+        nextVisitDate: v.nextVisitDate || null,
+        nextVisitTime: v.nextVisitTime || null,
+        skipNextVisit: 0,
+        assignedBy: assignedBy.id,
+        assignedByName: assignedBy.name,
+      });
+      insertedCount++;
+    }
+  }
+  return { insertedCount, userCount: input.assignments.length };
 }
 
 /** 指定日（YYYY-MM-DD）の訪問予定割り当てが1件以上あるか */

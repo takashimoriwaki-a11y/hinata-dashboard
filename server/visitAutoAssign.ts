@@ -12,6 +12,20 @@ import {
   type ZestVisit,
 } from "../shared/zestCsv";
 
+import {
+  matchAssignments,
+  parseAssignmentText,
+  type MatchStats,
+  type ParsedAssignment,
+} from "../shared/visitAssignParser";
+import { computeExpectedAssignments, runAssignmentChecks, type CheckProblem } from "../shared/visitAssignChecks";
+import {
+  decideAutoAssign,
+  summarizeProblems,
+  type AutoAssignDecision,
+  type RunLogEntry,
+} from "../shared/visitAutoAssignRun";
+
 export const VISIT_ASSIGN_MODEL = process.env.VISIT_ASSIGN_GEMINI_MODEL || "gemini-2.5-pro";
 
 type PromptRow = { id: number; title: string; body: string; sortOrder: number; updatedAt: Date | string | null };
@@ -145,4 +159,86 @@ export async function callGemini(turns: GeminiTurn[]): Promise<string> {
   const text = (result.text ?? "").trim();
   if (!text) throw new Error("Geminiから空の回答が返りました");
   return text;
+}
+
+// ===== ②の回答のチェックと、確定するかどうかの判断 =====
+
+/**
+ * ②の回答を解析し、マスタ照合・CSVから計算した正解との突き合わせを行う（Geminiは呼ばない）。
+ */
+export function evaluateAutoAssignAnswer(input: {
+  prepared: Pick<PreparedCsv, "visits">;
+  targetDate: string;
+  answer1: string;
+  answer2: string;
+  staff: Array<{ id: number; name: string | null }>;
+  patients: Array<{ id: number; name: string; team: string | null; active?: number | null }>;
+}) {
+  const parsed = parseAssignmentText(input.answer2, input.targetDate);
+  const preview = matchAssignments(parsed.assignments, input.staff, input.patients);
+  const expected = computeExpectedAssignments(input.prepared.visits, input.targetDate);
+  const problems = runAssignmentChecks({
+    targetDate: input.targetDate,
+    expected,
+    aiAssignments: parsed.assignments,
+    unparsedLines: parsed.unparsedLines,
+    answerTexts: [
+      { label: "①", text: input.answer1 },
+      { label: "②", text: input.answer2 },
+    ],
+    matchStats: preview.stats,
+    unmatchedUserNames: preview.assignments.filter((a) => !a.matched).map((a) => a.userName),
+    unmatchedPatientNames: preview.assignments.flatMap((a) =>
+      a.visits.filter((v) => !v.matched).map((v) => `${v.patientName}（${a.userName}）`),
+    ),
+  });
+  return { parsed, preview, expected, problems };
+}
+
+export type AssignPayload = {
+  date: string;
+  assignments: Array<{
+    userId: number;
+    userName: string;
+    visits: ParsedAssignment["visits"];
+  }>;
+};
+
+/**
+ * 「自動確定する」と問題の件数から、確定する／止める／試行（確定しない）を決め、確定するときだけ assign を呼ぶ。
+ * 結果は実行記録（RunLogEntry）として返す。問題が1件でもあれば、自動確定がオンでも assign は呼ばない。
+ */
+export async function finalizeAutoAssign(input: {
+  targetDate: string;
+  autoConfirm: boolean;
+  problems: CheckProblem[];
+  preview: { assignments: ParsedAssignment[]; stats: MatchStats };
+  assign: (payload: AssignPayload) => Promise<{ insertedCount: number; userCount: number }>;
+  now?: Date;
+  ranBy?: string;
+}): Promise<{
+  decision: AutoAssignDecision;
+  result: { insertedCount: number; userCount: number } | null;
+  logEntry: RunLogEntry;
+}> {
+  const decision = decideAutoAssign(input.autoConfirm, input.problems);
+  const base = {
+    date: input.targetDate,
+    ranAt: (input.now ?? new Date()).toISOString(),
+    autoConfirm: input.autoConfirm,
+    staffCount: input.preview.stats.totalUsers,
+    visitCount: input.preview.stats.totalVisits,
+    problemCount: input.problems.length,
+    reasons: summarizeProblems(input.problems),
+    ...(input.ranBy ? { ranBy: input.ranBy } : {}),
+  };
+  if (decision !== "confirm") {
+    return { decision, result: null, logEntry: { ...base, outcome: decision === "stop" ? "stopped" : "trial" } };
+  }
+  // 問題0件なら未マッチの職員はいないが、念のため userId のない職員は保存しない
+  const assignments = input.preview.assignments
+    .filter((a): a is ParsedAssignment & { userId: number } => a.userId !== null)
+    .map((a) => ({ userId: a.userId, userName: a.userName, visits: a.visits }));
+  const result = await input.assign({ date: input.targetDate, assignments });
+  return { decision, result, logEntry: { ...base, outcome: "confirmed", insertedCount: result.insertedCount } };
 }

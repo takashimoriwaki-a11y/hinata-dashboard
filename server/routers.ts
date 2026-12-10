@@ -1512,16 +1512,22 @@ import {
   deleteScheduleNote,
   isJapaneseHoliday,
   getVisitDayStore,
+  getVisitAutoConfirm,
+  setVisitAutoConfirm,
+  getVisitAutoAssignRunLog,
+  addVisitAutoAssignRunLog,
+  replaceDailyVisitAssignments,
   saveVisitDaysFromCsv,
 } from "./db";
 import { getNextVisitDay } from "../shared/visitDays";
 import { analyzeZestCsv, ZestCsvError } from "../shared/zestCsv";
-import { parseAssignmentText, matchAssignments } from "../shared/visitAssignParser";
-import { annotateVisitRoles, computeExpectedAssignments, runAssignmentChecks } from "../shared/visitAssignChecks";
+import { annotateVisitRoles } from "../shared/visitAssignChecks";
 import {
   buildSourceMessage,
   callGemini,
+  evaluateAutoAssignAnswer,
   fillPromptDates,
+  finalizeAutoAssign,
   findVisitAssignPrompts,
   prepareCsvForAutoAssign,
   VISIT_ASSIGN_MODEL,
@@ -2437,6 +2443,23 @@ async function ensureDirectReturnMonthTab(
 function parseDirectReturnAppendRowNumber(updatedRange: string): number | null {
   const rowMatch = updatedRange.match(/!A(\d+):/);
   return rowMatch ? parseInt(rowMatch[1]!, 10) : null;
+}
+
+/** 自動割当てがエラーで止まったことを実行記録に残す（記録の失敗は無視） */
+async function logAutoAssignError(targetDate: string, e: unknown, userName: string | null | undefined): Promise<void> {
+  const message = e instanceof Error ? e.message : String(e);
+  await addVisitAutoAssignRunLog({
+    date: targetDate,
+    ranAt: new Date().toISOString(),
+    outcome: "error",
+    autoConfirm: await getVisitAutoConfirm().catch(() => true),
+    staffCount: 0,
+    visitCount: 0,
+    problemCount: 0,
+    reasons: [],
+    error: message.slice(0, 200),
+    ...(userName ? { ranBy: userName } : {}),
+  }).catch((err) => console.error("[VisitAutoAssign] 実行記録の保存に失敗:", err));
 }
 
 export const appRouter = router({
@@ -3520,6 +3543,26 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
       return { todayKey, ...getNextVisitDay(todayKey, await getVisitDayStore()) };
     }),
 
+    /** 「自動確定する」の設定と実行記録（サーバーに保存。全端末共通） */
+    autoAssignSettings: protectedProcedure.query(async ({ ctx }) => {
+      if (ctx.user.role !== "admin" && ctx.user.role !== "super_admin") {
+        throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
+      }
+      const [autoConfirm, runLog] = await Promise.all([getVisitAutoConfirm(), getVisitAutoAssignRunLog()]);
+      return { autoConfirm, runLog };
+    }),
+
+    setAutoConfirm: protectedProcedure
+      .input(z.object({ autoConfirm: z.boolean() }))
+      .mutation(async ({ ctx, input }) => {
+        if (ctx.user.role !== "admin" && ctx.user.role !== "super_admin") {
+          throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
+        }
+        await setVisitAutoConfirm(input.autoConfirm);
+        console.log(`[VisitAutoAssign] autoConfirm=${input.autoConfirm} by user ${ctx.user.id}`);
+        return { autoConfirm: input.autoConfirm };
+      }),
+
     prepareFromCsv: protectedProcedure
       .input(z.object({
         /** CSVファイルのバイト列（base64） */
@@ -3584,6 +3627,7 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
             model: VISIT_ASSIGN_MODEL,
           };
         } catch (e) {
+          await logAutoAssignError(input.targetDate, e, ctx.user.name);
           if (e instanceof ZestCsvError) throw new TRPCError({ code: "BAD_REQUEST", message: e.message });
           throw e;
         }
@@ -3591,7 +3635,8 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
 
     /**
      * 自動割当て ステップ2：①の回答に続けて共有プロンプト②（ダブルチェック）を実行し、
-     * 解析・マスタ照合・CSVとの機械照合まで行う。保存はしない（問題0件なら画面側が bulkAssign を呼ぶ）
+     * 解析・マスタ照合・CSVとの機械照合を行い、「自動確定する」がオンで問題0件のときだけ確定（上書き保存）する。
+     * 結果（確定／止めた理由／試行）は実行記録に残す。
      */
     autoAssignStep2: protectedProcedure
       .input(z.object({
@@ -3616,32 +3661,41 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
             { role: "user", text: prompt2.body },
           ]);
 
-          const parsed = parseAssignmentText(answer2, input.targetDate);
           const [staff, patients] = await Promise.all([getAllStaff(), getAllPatientsIncludingInactive()]);
-          const preview = matchAssignments(parsed.assignments, staff, patients);
-          const expected = computeExpectedAssignments(prepared.visits, input.targetDate);
-          const problems = runAssignmentChecks({
+          const { parsed, preview, expected, problems } = evaluateAutoAssignAnswer({
+            prepared,
             targetDate: input.targetDate,
-            expected,
-            aiAssignments: parsed.assignments,
-            unparsedLines: parsed.unparsedLines,
-            answerTexts: [
-              { label: "①", text: input.answer1 },
-              { label: "②", text: answer2 },
-            ],
-            matchStats: preview.stats,
-            unmatchedUserNames: preview.assignments.filter((a) => !a.matched).map((a) => a.userName),
-            unmatchedPatientNames: preview.assignments.flatMap((a) =>
-              a.visits.filter((v) => !v.matched).map((v) => `${v.patientName}（${a.userName}）`),
-            ),
+            answer1: input.answer1,
+            answer2,
+            staff,
+            patients,
           });
+
+          // 確定するかどうかはサーバーの設定で決める。問題が1件でもあれば、自動確定がオンでも確定しない
+          const autoConfirm = await getVisitAutoConfirm();
+          const { decision, result, logEntry } = await finalizeAutoAssign({
+            targetDate: input.targetDate,
+            autoConfirm,
+            problems,
+            preview,
+            ranBy: ctx.user.name ?? undefined,
+            assign: (payload) =>
+              replaceDailyVisitAssignments(payload, { id: Number(ctx.user.id), name: ctx.user.name ?? "不明" }),
+          });
+          if (result) broadcastEvent("dailyVisitAssignments");
+          await addVisitAutoAssignRunLog(logEntry).catch((e) =>
+            console.error("[VisitAutoAssign] 実行記録の保存に失敗:", e)
+          );
           console.log(
             `[VisitAutoAssign] step2 ${input.targetDate} staff=${preview.stats.totalUsers} visits=${preview.stats.totalVisits} ` +
-            `problems=${problems.length} ${Date.now() - startedAt}ms`
+            `problems=${problems.length} decision=${decision}${result ? ` inserted=${result.insertedCount}` : ""} ${Date.now() - startedAt}ms`
           );
           return {
             answer2,
             preview,
+            decision,
+            autoConfirm,
+            result,
             /** preview.assignments と同じ形で、各行がCSV上の「担当」か「同行」か（CSVにない行は null） */
             previewRoles: annotateVisitRoles(expected, parsed.assignments),
             problems,
@@ -3653,6 +3707,7 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
             },
           };
         } catch (e) {
+          await logAutoAssignError(input.targetDate, e, ctx.user.name);
           if (e instanceof ZestCsvError) throw new TRPCError({ code: "BAD_REQUEST", message: e.message });
           throw e;
         }
@@ -3958,46 +4013,12 @@ ${todayStr}
         if (ctx.user.role !== "admin" && ctx.user.role !== "super_admin") {
           throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
         }
-        const db = await getDb();
-        if (!db) throw new Error("Database not available");
-        const { dailyVisitAssignments } = await import("../drizzle/schema");
-        const { eq, and, inArray } = await import("drizzle-orm");
-
-        // 1. 対象職員の当日分を全削除（上書き）
-        const userIds = input.assignments.map(a => a.userId);
-        if (userIds.length > 0) {
-          await db.delete(dailyVisitAssignments).where(
-            and(
-              eq(dailyVisitAssignments.date, input.date),
-              inArray(dailyVisitAssignments.userId, userIds)
-            )
-          );
-        }
-
-        // 2. 新規挿入
-        let insertedCount = 0;
-        for (const assignment of input.assignments) {
-          for (let i = 0; i < assignment.visits.length; i++) {
-            const v = assignment.visits[i];
-            await db.insert(dailyVisitAssignments).values({
-              userId: assignment.userId,
-              userName: assignment.userName,
-              date: input.date,
-              slotIndex: i,
-              patientId: v.patientId,
-              patientName: v.patientName,
-              team: v.team,
-              nextVisitDate: v.nextVisitDate || null,
-              nextVisitTime: v.nextVisitTime || null,
-              skipNextVisit: 0,
-              assignedBy: Number(ctx.user.id),
-              assignedByName: ctx.user.name ?? "不明",
-            });
-            insertedCount++;
-          }
-        }
+        const result = await replaceDailyVisitAssignments(input, {
+          id: Number(ctx.user.id),
+          name: ctx.user.name ?? "不明",
+        });
         broadcastEvent("dailyVisitAssignments");
-        return { success: true, insertedCount, userCount: input.assignments.length };
+        return { success: true, ...result };
       }),
 
     /**
