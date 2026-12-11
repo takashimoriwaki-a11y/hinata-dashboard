@@ -56,6 +56,18 @@ app.use("/api", (_req, res, next) => {
     });
   });
 
+  // 訪問割当て自動取込：Apps Script から ZEST CSV を受け取る（合言葉 VISIT_ASSIGN_INBOX_KEY 必須）
+  // 受け取って保存するだけで、割当ては実行しない（毎日19:40の自動取込が使う）。CSVの中身はログに出さない
+  app.post("/api/visit-assign/zest-csv-inbox", async (req, res) => {
+    const { handleZestCsvInbox } = await import("../visitAssignInbox");
+    const { saveVisitAssignCsvInbox } = await import("../db");
+    const r = await handleZestCsvInbox(
+      { key: req.get("x-inbox-key"), body: req.body },
+      { expectedKey: process.env.VISIT_ASSIGN_INBOX_KEY, save: (input) => saveVisitAssignCsvInbox(input) },
+    );
+    res.status(r.status).json(r.body);
+  });
+
   // ローカル認証エンドポイント（/api/auth/login, /api/auth/logout, /api/auth/setup）
   registerLocalAuthRoutes(app);
   // Google OAuth認証エンドポイント（/api/auth/google, /api/auth/google/callback）
@@ -2039,3 +2051,28 @@ function scheduleVisitAssignReminder() {
   console.log("[VisitAssignReminder] 訪問日20:00の訪問予定割り当てリマインドスケジューラーを開始しました");
 }
 scheduleVisitAssignReminder();
+
+// ========== 訪問割当て自動取込（毎日19:40 JST。VISIT_ASSIGN_AUTO_IMPORT_TIME で変更可） ==========
+// 今日18:45以降に受け取った最新の ZEST CSV で、管理画面の「ZEST CSVから自動作成」と同じ処理を実行する。
+// 実行した日は DB（app_settings）に記録するので、再起動しても同じ日に二重には動かない
+function scheduleVisitAutoImport() {
+  let running = false;
+  setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      const { createAutoImportDeps } = await import("../visitAutoAssignDeps");
+      const { runVisitAutoImportIfDue } = await import("../visitAutoImport");
+      const result = await runVisitAutoImportIfDue(createAutoImportDeps());
+      if (result.status !== "not_time") {
+        console.log(`[VisitAutoImport] 結果: ${result.status} 対象日=${result.targetDate ?? "-"} Chat=${result.chatSent ? "送信" : "なし"}`);
+      }
+    } catch (e) {
+      console.error("[VisitAutoImport] スケジューラーでエラー:", e);
+    } finally {
+      running = false;
+    }
+  }, 60 * 1000);
+  console.log("[VisitAutoImport] 訪問割当て自動取込スケジューラーを開始しました");
+}
+scheduleVisitAutoImport();

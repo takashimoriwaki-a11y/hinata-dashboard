@@ -152,6 +152,20 @@ export default function VisitAssignments() {
     onError: (err) => toast.error(`設定を保存できませんでした: ${err.message}`),
   });
   const setAutoConfirm = (v: boolean) => setAutoConfirmMutation.mutate({ autoConfirm: v });
+  // 自動取込：毎日19:40に、Apps Scriptから届いた夕方のZEST CSVで自動割当てを実行する（サーバーに保存。初期値オン）
+  const autoImport = autoSettingsQuery.data?.autoImport;
+  const setAutoImportMutation = trpc.dailyVisitAssignments.setAutoImport.useMutation({
+    onSuccess: (data) => {
+      void utils.dailyVisitAssignments.autoAssignSettings.invalidate();
+      toast.success(data.enabled ? "自動取込をオンにしました（全端末共通）" : "自動取込をオフにしました（全端末共通）");
+    },
+    onError: (err) => toast.error(`設定を保存できませんでした: ${err.message}`),
+  });
+  const formatJstDateTime = (iso: string | null | undefined) => {
+    if (!iso) return "なし";
+    const d = new Date(iso);
+    return d.toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", weekday: "short", hour: "2-digit", minute: "2-digit" });
+  };
   const [trialHistory, setTrialHistory] = useState<TrialHistoryEntry[]>(() => loadStorage(TRIAL_HISTORY_KEY, []));
   const [auto, setAuto] = useState<AutoState | null>(null);
   const step1Mutation = trpc.dailyVisitAssignments.autoAssignStep1.useMutation();
@@ -448,6 +462,26 @@ export default function VisitAssignments() {
                 {autoConfirm
                   ? "オン：チェックで問題0件なら確定まで自動で行います（問題が1件でもあれば止めます）。設定はサーバーに保存され、全端末共通です"
                   : "オフ（試行モード）：確定せず、手作業で割り当てた内容と比べます。設定はサーバーに保存され、全端末共通です"}
+              </span>
+            </span>
+          </label>
+
+          <label className="flex items-start gap-2 text-sm cursor-pointer select-none">
+            <input
+              type="checkbox"
+              className="mt-1"
+              checked={autoImport?.enabled ?? true}
+              disabled={autoSettingsQuery.isLoading || setAutoImportMutation.isPending}
+              onChange={(e) => setAutoImportMutation.mutate({ enabled: e.target.checked })}
+            />
+            <span>
+              自動取込：{(autoImport?.enabled ?? true) ? "オン" : "オフ"}
+              <span className="block text-xs text-muted-foreground">
+                毎日{autoImport?.time ?? "19:40"}に、18:45以降に届いた最新のZEST CSVで上と同じ処理を実行します（確定済みの日は上書きしません）。
+              </span>
+              <span className="block text-xs text-muted-foreground">
+                次回実行：{(autoImport?.enabled ?? true) ? formatJstDateTime(autoImport?.nextRunAt) : "停止中"}
+                {" ／ "}最後にCSVを受け取った日時：{formatJstDateTime(autoImport?.lastReceivedAt)}
               </span>
             </span>
           </label>

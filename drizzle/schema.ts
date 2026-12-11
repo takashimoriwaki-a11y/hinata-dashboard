@@ -1,4 +1,4 @@
-import { bigint, date, double, int, mediumtext, mysqlEnum, mysqlTable, text, timestamp, tinyint, unique, varchar } from "drizzle-orm/mysql-core";
+import { bigint, date, double, int, longtext, mediumtext, mysqlEnum, mysqlTable, text, timestamp, tinyint, unique, varchar } from "drizzle-orm/mysql-core";
 
 /**
  * Core user table backing auth flow.
@@ -1387,6 +1387,20 @@ export const dailyVisitAssignments = mysqlTable("daily_visit_assignments", {
 }));
 export type DailyVisitAssignment = typeof dailyVisitAssignments.$inferSelect;
 export type InsertDailyVisitAssignment = typeof dailyVisitAssignments.$inferInsert;
+
+/**
+ * 訪問割当て自動取込：Apps Script から送られた ZEST CSV の受け口（直近7日分だけ保存。利用者名を含むため古いものは自動削除）
+ * サーバー起動後の初回利用時に CREATE TABLE IF NOT EXISTS で作る（drizzle/0081_visit_assign_csv_inbox.sql と同じ定義）
+ */
+export const visitAssignCsvInbox = mysqlTable("visit_assign_csv_inbox", {
+  id: int("id").autoincrement().primaryKey(),
+  fileName: varchar("fileName", { length: 255 }).notNull(),
+  /** CSVのバイト列（base64。Shift_JIS/UTF-8 をそのまま保つ） */
+  csvBase64: longtext("csvBase64").notNull(),
+  /** 受信日時（エポックミリ秒） */
+  receivedAt: bigint("receivedAt", { mode: "number" }).notNull(),
+});
+export type VisitAssignCsvInboxRow = typeof visitAssignCsvInbox.$inferSelect;
 // ========== 訪問カード状態保存（端末跨ぎ同期用） ==========
 /**
  * 訪問カード状態保存テーブル

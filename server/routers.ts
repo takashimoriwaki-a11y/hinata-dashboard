@@ -1517,21 +1517,16 @@ import {
   getVisitAutoAssignRunLog,
   addVisitAutoAssignRunLog,
   replaceDailyVisitAssignments,
-  saveVisitDaysFromCsv,
+  getVisitAutoImportEnabled,
+  setVisitAutoImportEnabled,
+  getVisitAutoImportLastRun,
+  listVisitAssignCsvInbox,
 } from "./db";
+import { createAutoAssignDeps, getAutoImportTime } from "./visitAutoAssignDeps";
+import { loadZestCsvForAutoAssign, runAutoAssignStep1, runAutoAssignStep2 } from "./visitAutoAssignRunner";
+import { formatHm, nextAutoImportRunAt } from "../shared/visitAutoImport";
 import { getNextVisitDay } from "../shared/visitDays";
-import { analyzeZestCsv, ZestCsvError } from "../shared/zestCsv";
-import { annotateVisitRoles } from "../shared/visitAssignChecks";
-import {
-  buildSourceMessage,
-  callGemini,
-  evaluateAutoAssignAnswer,
-  fillPromptDates,
-  finalizeAutoAssign,
-  findVisitAssignPrompts,
-  prepareCsvForAutoAssign,
-  VISIT_ASSIGN_MODEL,
-} from "./visitAutoAssign";
+import { ZestCsvError } from "../shared/zestCsv";
 import { getTodayJstKey } from "../shared/patientTaskFilter";
 import { eq } from "drizzle-orm";
 import { users } from "../drizzle/schema";
@@ -3548,8 +3543,27 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
       if (ctx.user.role !== "admin" && ctx.user.role !== "super_admin") {
         throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
       }
-      const [autoConfirm, runLog] = await Promise.all([getVisitAutoConfirm(), getVisitAutoAssignRunLog()]);
-      return { autoConfirm, runLog };
+      const [autoConfirm, runLog, autoImport, lastRun, inbox] = await Promise.all([
+        getVisitAutoConfirm(),
+        getVisitAutoAssignRunLog(),
+        getVisitAutoImportEnabled(),
+        getVisitAutoImportLastRun(),
+        listVisitAssignCsvInbox().catch((e) => {
+          console.error("[VisitAutoImport] 受信CSVの一覧取得に失敗:", e);
+          return [];
+        }),
+      ]);
+      const time = getAutoImportTime();
+      return {
+        autoConfirm,
+        runLog,
+        autoImport: {
+          enabled: autoImport,
+          time: formatHm(time),
+          nextRunAt: nextAutoImportRunAt({ nowMs: Date.now(), time, lastRunKey: lastRun }),
+          lastReceivedAt: inbox[0] ? new Date(inbox[0].receivedAt).toISOString() : null,
+        },
+      };
     }),
 
     setAutoConfirm: protectedProcedure
@@ -3561,6 +3575,17 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
         await setVisitAutoConfirm(input.autoConfirm);
         console.log(`[VisitAutoAssign] autoConfirm=${input.autoConfirm} by user ${ctx.user.id}`);
         return { autoConfirm: input.autoConfirm };
+      }),
+
+    setAutoImport: protectedProcedure
+      .input(z.object({ enabled: z.boolean() }))
+      .mutation(async ({ ctx, input }) => {
+        if (ctx.user.role !== "admin" && ctx.user.role !== "super_admin") {
+          throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
+        }
+        await setVisitAutoImportEnabled(input.enabled);
+        console.log(`[VisitAutoImport] enabled=${input.enabled} by user ${ctx.user.id}`);
+        return { enabled: input.enabled };
       }),
 
     prepareFromCsv: protectedProcedure
@@ -3576,13 +3601,8 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
         const bytes = new Uint8Array(Buffer.from(input.csvBase64, "base64"));
         const todayKey = getTodayJstKey();
         try {
-          const { analysis } = analyzeZestCsv(bytes, { todayKey, isHoliday: isJapaneseHoliday });
-          // ZESTの列が揃っている（＝有効な訪問だけを数えている）ときだけ、訪問日として保存（20:00リマインド・対象日の初期値に使う）
-          if (analysis.missingColumns.length === 0) {
-            await saveVisitDaysFromCsv(analysis.dates, todayKey).catch((e) =>
-              console.error("[VisitAssign] 訪問日の保存に失敗:", e)
-            );
-          }
+          // 読込（自動取込と同じ関数。ZESTの列が揃っていれば訪問日として保存する）
+          const analysis = await loadZestCsvForAutoAssign(createAutoAssignDeps(), bytes, todayKey);
           console.log(
             `[VisitAssign] prepareFromCsv ${input.fileName ?? ""}: ${analysis.encoding} rows=${analysis.rowCount} ` +
             `skipped=${analysis.skippedRowCount} past=${analysis.pastRowCount} suggested=${analysis.suggestedDate}`
@@ -3609,23 +3629,11 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
           throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
         }
         try {
-          const todayKey = getTodayJstKey();
-          const prepared = prepareCsvForAutoAssign(
-            new Uint8Array(Buffer.from(input.csvBase64, "base64")), todayKey, input.targetDate,
-          );
-          const { prompt1, prompt2 } = findVisitAssignPrompts(await getSharedPrompts());
-          const startedAt = Date.now();
-          const answer1 = await callGemini([
-            { role: "user", text: buildSourceMessage(prepared.sourceCsv, fillPromptDates(prompt1.body, todayKey, input.targetDate)) },
-          ]);
-          console.log(`[VisitAutoAssign] step1 ${input.targetDate} rows=${prepared.sourceRowCount} model=${VISIT_ASSIGN_MODEL} ${Date.now() - startedAt}ms`);
-          return {
-            answer1,
-            prompt1Title: prompt1.title,
-            prompt2Title: prompt2.title,
-            sourceRowCount: prepared.sourceRowCount,
-            model: VISIT_ASSIGN_MODEL,
-          };
+          return await runAutoAssignStep1(createAutoAssignDeps(), {
+            bytes: new Uint8Array(Buffer.from(input.csvBase64, "base64")),
+            todayKey: getTodayJstKey(),
+            targetDate: input.targetDate,
+          });
         } catch (e) {
           await logAutoAssignError(input.targetDate, e, ctx.user.name);
           if (e instanceof ZestCsvError) throw new TRPCError({ code: "BAD_REQUEST", message: e.message });
@@ -3649,63 +3657,16 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
           throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
         }
         try {
-          const todayKey = getTodayJstKey();
-          const prepared = prepareCsvForAutoAssign(
-            new Uint8Array(Buffer.from(input.csvBase64, "base64")), todayKey, input.targetDate,
-          );
-          const { prompt1, prompt2 } = findVisitAssignPrompts(await getSharedPrompts());
-          const startedAt = Date.now();
-          const answer2 = await callGemini([
-            { role: "user", text: buildSourceMessage(prepared.sourceCsv, fillPromptDates(prompt1.body, todayKey, input.targetDate)) },
-            { role: "model", text: input.answer1 },
-            { role: "user", text: prompt2.body },
-          ]);
-
-          const [staff, patients] = await Promise.all([getAllStaff(), getAllPatientsIncludingInactive()]);
-          const { parsed, preview, expected, problems } = evaluateAutoAssignAnswer({
-            prepared,
+          // ②の実行・照合・確定判断（自動取込と同じ関数）
+          const { logEntry: _logEntry, ...r2 } = await runAutoAssignStep2(createAutoAssignDeps(), {
+            bytes: new Uint8Array(Buffer.from(input.csvBase64, "base64")),
+            todayKey: getTodayJstKey(),
             targetDate: input.targetDate,
             answer1: input.answer1,
-            answer2,
-            staff,
-            patients,
-          });
-
-          // 確定するかどうかはサーバーの設定で決める。問題が1件でもあれば、自動確定がオンでも確定しない
-          const autoConfirm = await getVisitAutoConfirm();
-          const { decision, result, logEntry } = await finalizeAutoAssign({
-            targetDate: input.targetDate,
-            autoConfirm,
-            problems,
-            preview,
             ranBy: ctx.user.name ?? undefined,
-            assign: (payload) =>
-              replaceDailyVisitAssignments(payload, { id: Number(ctx.user.id), name: ctx.user.name ?? "不明" }),
+            assignedBy: { id: Number(ctx.user.id), name: ctx.user.name ?? "不明" },
           });
-          if (result) broadcastEvent("dailyVisitAssignments");
-          await addVisitAutoAssignRunLog(logEntry).catch((e) =>
-            console.error("[VisitAutoAssign] 実行記録の保存に失敗:", e)
-          );
-          console.log(
-            `[VisitAutoAssign] step2 ${input.targetDate} staff=${preview.stats.totalUsers} visits=${preview.stats.totalVisits} ` +
-            `problems=${problems.length} decision=${decision}${result ? ` inserted=${result.insertedCount}` : ""} ${Date.now() - startedAt}ms`
-          );
-          return {
-            answer2,
-            preview,
-            decision,
-            autoConfirm,
-            result,
-            /** preview.assignments と同じ形で、各行がCSV上の「担当」か「同行」か（CSVにない行は null） */
-            previewRoles: annotateVisitRoles(expected, parsed.assignments),
-            problems,
-            expectedStats: {
-              staffCount: expected.assignments.length,
-              visitCount: expected.assignments.reduce((n, a) => n + a.visits.length, 0),
-              mainCount: expected.assignments.reduce((n, a) => n + a.visits.filter((v) => v.role === "main").length, 0),
-              companionCount: expected.assignments.reduce((n, a) => n + a.visits.filter((v) => v.role === "companion").length, 0),
-            },
-          };
+          return r2;
         } catch (e) {
           await logAutoAssignError(input.targetDate, e, ctx.user.name);
           if (e instanceof ZestCsvError) throw new TRPCError({ code: "BAD_REQUEST", message: e.message });

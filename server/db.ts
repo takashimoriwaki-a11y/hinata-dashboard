@@ -3597,3 +3597,101 @@ export async function deleteAllVisitCardStates(userId: number, dateKey: string):
       eq(visitCardStates.dateKey, dateKey),
     ));
 }
+// ============================================================
+// 訪問割当て自動取込：ZEST CSV の受け口（直近7日分だけ保存）と設定
+// ============================================================
+import { visitAssignCsvInbox } from "../drizzle/schema";
+import {
+  AUTO_IMPORT_LAST_RUN_KEY,
+  AUTO_IMPORT_SETTING_KEY,
+  inboxPurgeBefore,
+  parseAutoImportEnabled,
+  type InboxCsvMeta,
+} from "../shared/visitAutoImport";
+
+let _inboxTableReady: Promise<void> | null = null;
+/** 受け口のテーブルがなければ作る（drizzle/0081_visit_assign_csv_inbox.sql と同じ定義） */
+async function ensureCsvInboxTable(): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  if (!_inboxTableReady) {
+    _inboxTableReady = db
+      .execute(sql`CREATE TABLE IF NOT EXISTS \`visit_assign_csv_inbox\` (
+        \`id\` int AUTO_INCREMENT NOT NULL,
+        \`fileName\` varchar(255) NOT NULL,
+        \`csvBase64\` longtext NOT NULL,
+        \`receivedAt\` bigint NOT NULL,
+        CONSTRAINT \`visit_assign_csv_inbox_id\` PRIMARY KEY(\`id\`)
+      )`)
+      .then(() => undefined)
+      .catch((e) => {
+        _inboxTableReady = null;
+        throw e;
+      });
+  }
+  await _inboxTableReady;
+}
+
+/** 7日より前に受け取ったCSVを消す。消した件数を返す */
+export async function purgeOldVisitAssignCsvInbox(nowMs = Date.now()): Promise<number> {
+  await ensureCsvInboxTable();
+  const db = (await getDb())!;
+  const res = await db.delete(visitAssignCsvInbox).where(lt(visitAssignCsvInbox.receivedAt, inboxPurgeBefore(nowMs)));
+  return Number((res as unknown as [{ affectedRows?: number }])[0]?.affectedRows ?? 0);
+}
+
+/** 受け取ったCSVを保存し（古いものは消す）、id と受信日時を返す */
+export async function saveVisitAssignCsvInbox(
+  input: { fileName: string; csvBase64: string },
+  nowMs = Date.now(),
+): Promise<{ id: number; receivedAt: number }> {
+  await ensureCsvInboxTable();
+  const db = (await getDb())!;
+  const res = await db
+    .insert(visitAssignCsvInbox)
+    .values({ fileName: input.fileName.slice(0, 255), csvBase64: input.csvBase64, receivedAt: nowMs });
+  const id = Number((res as unknown as [{ insertId?: number }])[0]?.insertId ?? 0);
+  await purgeOldVisitAssignCsvInbox(nowMs).catch((e) => console.error("[VisitAutoImport] 古いCSVの削除に失敗:", e));
+  return { id, receivedAt: nowMs };
+}
+
+/** 保存中のCSVの一覧（中身なし・新しい順） */
+export async function listVisitAssignCsvInbox(): Promise<InboxCsvMeta[]> {
+  await ensureCsvInboxTable();
+  const db = (await getDb())!;
+  return db
+    .select({ id: visitAssignCsvInbox.id, fileName: visitAssignCsvInbox.fileName, receivedAt: visitAssignCsvInbox.receivedAt })
+    .from(visitAssignCsvInbox)
+    .orderBy(desc(visitAssignCsvInbox.receivedAt))
+    .limit(100);
+}
+
+/** CSVの中身（base64） */
+export async function getVisitAssignCsvInboxBody(id: number): Promise<string | null> {
+  await ensureCsvInboxTable();
+  const db = (await getDb())!;
+  const rows = await db
+    .select({ csvBase64: visitAssignCsvInbox.csvBase64 })
+    .from(visitAssignCsvInbox)
+    .where(eq(visitAssignCsvInbox.id, id))
+    .limit(1);
+  return rows[0]?.csvBase64 ?? null;
+}
+
+/** 訪問割当ての「自動取込」（未設定ならオン） */
+export async function getVisitAutoImportEnabled(): Promise<boolean> {
+  return parseAutoImportEnabled(await getSetting(AUTO_IMPORT_SETTING_KEY, ""));
+}
+
+export async function setVisitAutoImportEnabled(value: boolean): Promise<void> {
+  await setSetting(AUTO_IMPORT_SETTING_KEY, value ? "true" : "false");
+}
+
+/** 自動取込を最後に実行した日（JST の YYYY-MM-DD） */
+export async function getVisitAutoImportLastRun(): Promise<string | null> {
+  return (await getSetting(AUTO_IMPORT_LAST_RUN_KEY, "")) || null;
+}
+
+export async function setVisitAutoImportLastRun(dateKey: string): Promise<void> {
+  await setSetting(AUTO_IMPORT_LAST_RUN_KEY, dateKey);
+}
