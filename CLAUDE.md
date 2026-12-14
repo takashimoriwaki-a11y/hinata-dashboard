@@ -26,6 +26,17 @@
    - 実行した日は `app_settings` の `visit_assign_auto_import_last_run` に記録する。再起動しても同じ日に二重には動かない。19:40 を過ぎて再起動した場合は、23:00 までなら追いかけて実行する。
 5. 20:00 の未登録リマインド（`scheduleVisitAssignReminder`）は安全網としてそのまま残す。
 
+### 停止理由の詳細と再実行ボタン
+- 実行記録（`app_settings` の `visit_assign_run_log`）の各回に `details`（問題ごとの種類・利用者名・担当職員・①②の値・CSVから計算した値）を残す。`reasons` と一行説明には氏名を入れない。
+  - 詳細は管理画面（`autoAssignSettings`、管理者のみ）だけに返す。Chat とサーバーログには出さない。
+  - 氏名を含む詳細は7日を過ぎた記録から消す（`appendRunLog` → `dropOldRunLogDetails`）。1回あたり50件まで。
+  - 画面の実行記録で、詳細のある行を押すと開く。
+- 「受信済みCSVで今すぐ再実行」（tRPC `rerunAutoImportNow`、`startVisitAutoImportNow`）
+  - 受け口で最後に受け取ったCSV（時刻は問わない）で、19:40 と同じ処理を1回実行する。対象日の決め方・停止条件・確定済みの日を上書きしないルールは同じ。
+  - 実行記録の実行者と assignedBy は押した人。Chat は送らない。`visit_assign_auto_import_last_run` には触らない。
+  - ①②は時間がかかるので裏で実行し、すぐ返す。実行中は画面が5秒ごとに読み直す。
+  - 19:40 と再実行は同時に動かない（ロック）。19:40 が実行中にぶつかったら、その分は見送って次の1分で実行する。
+
 ### 共通の処理
 `server/visitAutoAssignRunner.ts` に処理をまとめている。画面の「ZEST CSVから自動作成」（tRPC の `prepareFromCsv` / `autoAssignStep1` / `autoAssignStep2`）と自動取込の両方がここを使う。
 - 画面は、Gemini の待ち時間で通信が切れないよう、①と②を別々のリクエストで呼ぶ。

@@ -478,8 +478,12 @@ describe("自動確定（本番運用）", () => {
     expect(r.result).toBeNull();
     expect(r.logEntry).toMatchObject({ outcome: "stopped", autoConfirm: true, problemCount: 1 });
     expect(r.logEntry.reasons).toEqual([{ kind: "csv_unassigned", label: "ZESTで担当職員が未設定", count: 1 }]);
-    // 記録には利用者の氏名を残さない
-    expect(JSON.stringify(r.logEntry)).not.toContain("山本");
+    // 理由の種類（Chatにも使う）と一行説明には氏名を入れない。氏名は管理画面用の詳細だけに入る
+    expect(JSON.stringify(r.logEntry.reasons)).not.toContain("山本");
+    expect(describeRunOutcome(r.logEntry)).not.toContain("山本");
+    expect(r.logEntry.details).toEqual([
+      expect.objectContaining({ kind: "csv_unassigned", patientName: "山本次郎", note: "CSV 11行目" }),
+    ]);
     expect(describeRunOutcome(r.logEntry)).toBe("止めました：ZESTで担当職員が未設定1件");
   });
 

@@ -3,7 +3,7 @@
  * 全職員分の訪問予定をテキストで一括入力 → 解析 → 各職員のアカウントに保存
  * 【職員名】形式はブラウザ側でルール解析（サーバーAI待ちで固まらない）
  */
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -23,7 +23,7 @@ import {
   type ComparableAssignment,
   type CompareResult,
 } from "@shared/visitAssignCompare";
-import { describeRunOutcome } from "@shared/visitAutoAssignRun";
+import { describeRunOutcome, type RunProblemDetail } from "@shared/visitAutoAssignRun";
 
 const DOW_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
 
@@ -66,6 +66,74 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
     binary += String.fromCharCode(...Array.from(bytes.subarray(i, i + chunk)));
   }
   return btoa(binary);
+}
+
+/** 再実行ボタンの結果 → 表示文 */
+function describeRerunStatus(status: string): string {
+  switch (status) {
+    case "confirmed":
+      return "確定しました";
+    case "stopped":
+      return "問題があったため止めました（下の実行記録の詳細を見てください）";
+    case "period_stop":
+      return "CSVの期間が合わないため止めました";
+    case "trial":
+      return "試行モードのため確定していません";
+    case "already_assigned":
+    case "missing_csv_already_assigned":
+      return "対象日は確定済みのため上書きしませんでした";
+    case "no_target":
+      return "CSVに今日より後の訪問がありません";
+    case "no_inbox_csv":
+      return "受け取ったCSVがありません";
+    case "busy":
+      return "別の実行中だったため実行しませんでした";
+    case "error":
+      return "エラーで止まりました";
+    default:
+      return status;
+  }
+}
+
+/** 実行記録の詳細（止めた理由を1件ずつ。氏名を含むため管理画面だけで表示する） */
+function RunLogDetails({ details, omitted }: { details: RunProblemDetail[]; omitted?: number }) {
+  const hasCompare = details.some((d) => d.ai !== undefined || d.csv !== undefined);
+  return (
+    <div className="space-y-1">
+      <table className="w-full text-xs bg-background rounded border">
+        <thead>
+          <tr className="text-muted-foreground text-left">
+            <th className="py-1 px-2 font-medium">種類</th>
+            <th className="py-1 px-2 font-medium">利用者</th>
+            <th className="py-1 px-2 font-medium">担当職員</th>
+            {hasCompare && <th className="py-1 px-2 font-medium">①②（AI）の値</th>}
+            {hasCompare && <th className="py-1 px-2 font-medium">CSVから計算した値</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {details.map((d, i) => (
+            <tr key={i} className="border-t border-border align-top">
+              <td className="py-1 px-2 whitespace-nowrap">{d.label}</td>
+              <td className="py-1 px-2 whitespace-nowrap">{d.patientName ? `${d.patientName}さん` : "—"}</td>
+              <td className="py-1 px-2 whitespace-nowrap">{d.staffName ?? "—"}</td>
+              {hasCompare && <td className="py-1 px-2 text-red-600 dark:text-red-400">{d.ai ?? "—"}</td>}
+              {hasCompare && <td className="py-1 px-2 text-green-700 dark:text-green-400">{d.csv ?? "—"}</td>}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <ul className="list-disc pl-5 text-muted-foreground">
+        {details.map((d, i) => (
+          <li key={i}>
+            {d.message}
+            {d.note && !d.message.includes(d.note) ? `（${d.note}）` : ""}
+          </li>
+        ))}
+      </ul>
+      {omitted ? <p className="text-muted-foreground">ほか{omitted}件は省略しました</p> : null}
+      <p className="text-muted-foreground">利用者・職員の名前を含む詳細は7日で消えます（件数と理由の種類は残ります）。</p>
+    </div>
+  );
 }
 
 export default function VisitAssignments() {
@@ -138,7 +206,10 @@ export default function VisitAssignments() {
     comparing?: boolean;
   };
   // 自動確定：サーバーに保存（初期値オン）。実際に確定するかはサーバーが設定と問題の件数で判断する
-  const autoSettingsQuery = trpc.dailyVisitAssignments.autoAssignSettings.useQuery();
+  // 19:40 または再実行ボタンの処理中は、終わるまで5秒ごとに読み直す（結果を実行記録に出すため）
+  const autoSettingsQuery = trpc.dailyVisitAssignments.autoAssignSettings.useQuery(undefined, {
+    refetchInterval: (q) => (q.state.data?.autoImport.running ? 5000 : false),
+  });
   const autoConfirm = autoSettingsQuery.data?.autoConfirm ?? true;
   const runLog = autoSettingsQuery.data?.runLog ?? [];
   const setAutoConfirmMutation = trpc.dailyVisitAssignments.setAutoConfirm.useMutation({
@@ -161,6 +232,23 @@ export default function VisitAssignments() {
     },
     onError: (err) => toast.error(`設定を保存できませんでした: ${err.message}`),
   });
+  // 受信済みCSVで今すぐ再実行（19:40 と同じ処理。裏で実行し、結果は実行記録に出る）
+  const rerunMutation = trpc.dailyVisitAssignments.rerunAutoImportNow.useMutation({
+    onSuccess: () => {
+      void utils.dailyVisitAssignments.autoAssignSettings.invalidate();
+      toast.success("受信済みCSVで再実行を始めました。①②の実行に数分かかります。結果は下の実行記録に出ます");
+    },
+    onError: (err) => toast.error(`再実行できませんでした: ${err.message}`),
+  });
+  const autoImportRunning = autoImport?.running ?? null;
+  const prevRunningRef = useRef<boolean>(false);
+  useEffect(() => {
+    // 実行が終わったら、割当ての表示も読み直す
+    if (prevRunningRef.current && !autoImportRunning) void utils.dailyVisitAssignments.invalidate();
+    prevRunningRef.current = !!autoImportRunning;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- utils はこの下で宣言（描画中に参照しない）
+  }, [autoImportRunning]);
+  const [openRunLog, setOpenRunLog] = useState<string | null>(null);
   const formatJstDateTime = (iso: string | null | undefined) => {
     if (!iso) return "なし";
     const d = new Date(iso);
@@ -486,6 +574,42 @@ export default function VisitAssignments() {
             </span>
           </label>
 
+          <div className="flex flex-wrap items-center gap-2 pl-6">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={!autoImport?.lastReceivedAt || !!autoImportRunning || rerunMutation.isPending}
+              onClick={() => {
+                if (
+                  !window.confirm(
+                    `受け口で最後に受け取ったCSV（${formatJstDateTime(autoImport?.lastReceivedAt)}受信）で、` +
+                      `${autoImport?.time ?? "19:40"}と同じ処理（①②→照合→問題0件なら確定）を今すぐ1回実行します。\n` +
+                      "確定済みの日は上書きしません。Chatへの通知はしません。よろしいですか？",
+                  )
+                )
+                  return;
+                rerunMutation.mutate();
+              }}
+            >
+              {autoImportRunning || rerunMutation.isPending ? (
+                <Loader2 className="h-4 w-4 mr-1 animate-spin" />
+              ) : (
+                <Bot className="h-4 w-4 mr-1" />
+              )}
+              受信済みCSVで今すぐ再実行
+            </Button>
+            <span className="text-xs text-muted-foreground">
+              {autoImportRunning
+                ? `実行中（${autoImportRunning.ranBy}・${formatJstDateTime(autoImportRunning.startedAt)}開始）…`
+                : autoImport?.lastManualRerun
+                  ? `前回の再実行：${describeRerunStatus(autoImport.lastManualRerun.status)}` +
+                    `${autoImport.lastManualRerun.targetDate ? `（対象日 ${autoImport.lastManualRerun.targetDate}）` : ""}` +
+                    `・${autoImport.lastManualRerun.ranBy}・${formatJstDateTime(autoImport.lastManualRerun.finishedAt)}`
+                  : "対象日の決め方・止める条件・確定済みの日は上書きしないルールは自動取込と同じです"}
+            </span>
+          </div>
+
           {csvSummary && csvSummary.missingColumns.length === 0 && (
             <div className="flex items-center justify-end gap-2">
               {targetDayInCsv && (
@@ -667,8 +791,16 @@ export default function VisitAssignments() {
                     </tr>
                   </thead>
                   <tbody>
-                    {runLog.slice(0, 14).map((e) => (
-                      <tr key={e.ranAt} className="border-t border-border align-top">
+                    {runLog.slice(0, 14).map((e) => {
+                      const hasDetails = (e.details?.length ?? 0) > 0;
+                      const isOpen = openRunLog === e.ranAt;
+                      return (
+                      <Fragment key={e.ranAt}>
+                      <tr
+                        className={`border-t border-border align-top ${hasDetails ? "cursor-pointer hover:bg-muted/50" : ""}`}
+                        onClick={hasDetails ? () => setOpenRunLog(isOpen ? null : e.ranAt) : undefined}
+                        title={hasDetails ? "押すと止めた理由の詳細を開きます" : undefined}
+                      >
                         <td className="py-1 pr-2 whitespace-nowrap">{e.date}</td>
                         <td
                           className={`py-1 pr-2 ${
@@ -681,13 +813,25 @@ export default function VisitAssignments() {
                         >
                           {e.outcome === "confirmed" ? "✅ " : e.outcome === "trial" ? "" : "⛔ "}
                           {describeRunOutcome(e)}
+                          {hasDetails && (
+                            <span className="ml-1 text-muted-foreground underline">{isOpen ? "詳細を閉じる" : "詳細"}</span>
+                          )}
                         </td>
                         <td className="py-1 pr-2 whitespace-nowrap text-muted-foreground">
                           {new Date(e.ranAt).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
                         </td>
                         <td className="py-1 whitespace-nowrap text-muted-foreground">{e.ranBy ?? ""}</td>
                       </tr>
-                    ))}
+                      {hasDetails && isOpen && (
+                        <tr className="bg-muted/30">
+                          <td colSpan={4} className="p-2">
+                            <RunLogDetails details={e.details ?? []} omitted={e.detailsOmitted} />
+                          </td>
+                        </tr>
+                      )}
+                      </Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

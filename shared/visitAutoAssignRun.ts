@@ -1,12 +1,18 @@
 /**
  * 訪問割当て自動化：「自動確定する」の設定と実行記録（サーバーの app_settings に保存。全端末共通）
- * 実行記録には利用者・職員の氏名を残さない（件数と止まった理由の種類だけ）。
+ * 実行記録の reasons（Chat にも使う）には氏名を入れない（件数と止まった理由の種類だけ）。
+ * 問題ごとの詳細（details）には利用者・職員の氏名が入る。管理画面（管理者）だけに返し、
+ * Chat・サーバーログには出さない。受信CSVと同じく7日を過ぎた記録からは消す。
  */
-import type { CheckProblem } from "./visitAssignChecks";
+import type { CheckProblem, CheckProblemDetail } from "./visitAssignChecks";
 
 export const AUTO_CONFIRM_SETTING_KEY = "visit_assign_auto_confirm";
 export const RUN_LOG_SETTING_KEY = "visit_assign_run_log";
 export const RUN_LOG_MAX = 60;
+/** 1回の実行で残す詳細の上限（app_settings が大きくなりすぎないように） */
+export const RUN_LOG_DETAILS_MAX = 50;
+/** 詳細（氏名を含む）を残す日数。受信CSVの保存期間と同じ */
+export const RUN_LOG_DETAILS_RETENTION_DAYS = 7;
 
 /** 設定値 → 自動確定するか。未設定（初回）はオン */
 export function parseAutoConfirm(raw: string | null | undefined): boolean {
@@ -53,6 +59,27 @@ export function summarizeProblems(problems: ReadonlyArray<Pick<CheckProblem, "ki
   }));
 }
 
+/** 問題1件の詳細（画面用。氏名を含む） */
+export type RunProblemDetail = CheckProblemDetail & {
+  kind: string;
+  label: string;
+  /** 照合処理が出した説明文 */
+  message: string;
+};
+
+/** 問題 → 実行記録に残す詳細（上限 RUN_LOG_DETAILS_MAX 件） */
+export function problemDetails(
+  problems: ReadonlyArray<Pick<CheckProblem, "kind" | "message" | "detail">>,
+  max = RUN_LOG_DETAILS_MAX,
+): RunProblemDetail[] {
+  return problems.slice(0, max).map((p) => ({
+    kind: p.kind,
+    label: PROBLEM_KIND_LABELS[p.kind as CheckProblem["kind"]] ?? p.kind,
+    message: p.message,
+    ...(p.detail ?? {}),
+  }));
+}
+
 export type RunLogEntry = {
   /** 対象日 YYYY-MM-DD */
   date: string;
@@ -69,6 +96,10 @@ export type RunLogEntry = {
   insertedCount?: number;
   problemCount: number;
   reasons: RunReason[];
+  /** 問題ごとの詳細（氏名を含む。管理画面だけに出す。7日を過ぎたら消す） */
+  details?: RunProblemDetail[];
+  /** 詳細が多すぎて省いた件数 */
+  detailsOmitted?: number;
   /** outcome=error のときのエラー内容（短く切る） */
   error?: string;
   ranBy?: string;
@@ -84,9 +115,24 @@ export function parseRunLog(raw: string | null | undefined): RunLogEntry[] {
   }
 }
 
-/** 新しい記録を先頭に追加し、新しい順に最大 RUN_LOG_MAX 件残す */
-export function appendRunLog(prev: RunLogEntry[], entry: RunLogEntry, max = RUN_LOG_MAX): RunLogEntry[] {
-  return [entry, ...prev].sort((a, b) => b.ranAt.localeCompare(a.ranAt)).slice(0, max);
+/** 氏名を含む詳細を、保存期間（7日）を過ぎた記録から消す */
+export function dropOldRunLogDetails(log: RunLogEntry[], nowMs: number): RunLogEntry[] {
+  const limit = nowMs - RUN_LOG_DETAILS_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  return log.map((e) => {
+    if (!e.details || Date.parse(e.ranAt) >= limit) return e;
+    const { details: _d, detailsOmitted: _o, ...rest } = e;
+    return rest;
+  });
+}
+
+/** 新しい記録を先頭に追加し、新しい順に最大 RUN_LOG_MAX 件残す（古い記録の詳細は消す） */
+export function appendRunLog(
+  prev: RunLogEntry[],
+  entry: RunLogEntry,
+  max = RUN_LOG_MAX,
+  nowMs = Date.now(),
+): RunLogEntry[] {
+  return dropOldRunLogDetails([entry, ...prev].sort((a, b) => b.ranAt.localeCompare(a.ranAt)).slice(0, max), nowMs);
 }
 
 /** 画面表示用の一行説明 */

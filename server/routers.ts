@@ -1522,7 +1522,8 @@ import {
   getVisitAutoImportLastRun,
   listVisitAssignCsvInbox,
 } from "./db";
-import { createAutoAssignDeps, getAutoImportTime } from "./visitAutoAssignDeps";
+import { createAutoAssignDeps, createAutoImportDeps, getAutoImportTime } from "./visitAutoAssignDeps";
+import { getAutoImportRunning, getLastManualRerun, startVisitAutoImportNow } from "./visitAutoImport";
 import { loadZestCsvForAutoAssign, runAutoAssignStep1, runAutoAssignStep2 } from "./visitAutoAssignRunner";
 import { formatHm, nextAutoImportRunAt } from "../shared/visitAutoImport";
 import { getNextVisitDay } from "../shared/visitDays";
@@ -3562,8 +3563,44 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
           time: formatHm(time),
           nextRunAt: nextAutoImportRunAt({ nowMs: Date.now(), time, lastRunKey: lastRun }),
           lastReceivedAt: inbox[0] ? new Date(inbox[0].receivedAt).toISOString() : null,
+          /** 19:40 または再実行ボタンの処理中なら、始めた日時と実行者 */
+          running: (() => {
+            const r = getAutoImportRunning();
+            return r ? { startedAt: new Date(r.startedAt).toISOString(), ranBy: r.ranBy } : null;
+          })(),
+          /** 再実行ボタンの最後の結果 */
+          lastManualRerun: (() => {
+            const r = getLastManualRerun();
+            return r
+              ? { status: r.status, targetDate: r.targetDate ?? null, ranBy: r.ranBy, finishedAt: new Date(r.finishedAt).toISOString() }
+              : null;
+          })(),
         },
       };
+    }),
+
+    /**
+     * 「受信済みCSVで今すぐ再実行」：受け口で最後に受け取ったCSVで、19:40 と同じ処理（①②→照合→問題0件なら確定）を1回実行する。
+     * 対象日の決め方・停止条件・確定済みの日は上書きしないルールは 19:40 と同じ。実行者は押した人。Chat は送らない。
+     * ①②は時間がかかるため裏で実行し、すぐ返す（結果は autoAssignSettings の実行記録で見る）。
+     */
+    rerunAutoImportNow: protectedProcedure.mutation(async ({ ctx }) => {
+      if (ctx.user.role !== "admin" && ctx.user.role !== "super_admin") {
+        throw new TRPCError({ code: "FORBIDDEN", message: "管理者のみ操作できます" });
+      }
+      const inbox = await listVisitAssignCsvInbox();
+      if (inbox.length === 0) {
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "受け口で受け取ったCSVがありません（7日より前のものは消えます）" });
+      }
+      const { started } = startVisitAutoImportNow(createAutoImportDeps(), {
+        id: Number(ctx.user.id),
+        name: ctx.user.name ?? "不明",
+      });
+      if (!started) {
+        throw new TRPCError({ code: "CONFLICT", message: "自動割当てを実行中です。終わってからもう一度押してください" });
+      }
+      console.log(`[VisitAutoImport] 再実行ボタン by user ${ctx.user.id} CSV#${inbox[0].id}`);
+      return { started: true, csvReceivedAt: new Date(inbox[0].receivedAt).toISOString() };
     }),
 
     setAutoConfirm: protectedProcedure

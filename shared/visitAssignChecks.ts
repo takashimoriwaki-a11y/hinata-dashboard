@@ -123,6 +123,20 @@ export type CheckProblem = {
     | "next_visit_mismatch"
     | "order_mismatch";
   message: string;
+  /** 画面（管理者のみ）で見せる詳細。氏名を含むため Chat・サーバーログには出さない */
+  detail?: CheckProblemDetail;
+};
+
+/** 問題の詳細（どの利用者・職員の、何が違ったか） */
+export type CheckProblemDetail = {
+  staffName?: string;
+  patientName?: string;
+  /** ①②（AI）の値 */
+  ai?: string;
+  /** CSV／コードで計算した値 */
+  csv?: string;
+  /** 補足（CSVの行番号など） */
+  note?: string;
 };
 
 const UNASSIGNED_RE = /未割り?当て?|未割付|担当(?:者|職員)?(?:なし|未定|未設定)/;
@@ -154,12 +168,14 @@ export function runAssignmentChecks(input: {
     problems.push({
       kind: "csv_unassigned",
       message: `ZESTで担当職員が未設定の訪問があります：${v.patientName}さん ${v.start || "時刻なし"}（CSV ${v.line}行目）`,
+      detail: { patientName: v.patientName, csv: `${v.start || "時刻なし"} 担当職員なし`, note: `CSV ${v.line}行目` },
     });
   }
   for (const v of expected.missingStartOnTarget) {
     problems.push({
       kind: "csv_missing_start",
       message: `開始時刻が空欄の訪問があります：${v.patientName}さん（CSV ${v.line}行目）`,
+      detail: { patientName: v.patientName, csv: "開始時刻なし", note: `CSV ${v.line}行目` },
     });
   }
 
@@ -169,6 +185,11 @@ export function runAssignmentChecks(input: {
       message:
         `同行職員2が入っている訪問があります（自動割当ては同行職員1までしか扱えません）：` +
         `${v.patientName}さん ${v.start || "時刻なし"} 同行職員2：${v.companion2Name}（CSV ${v.line}行目）`,
+      detail: {
+        patientName: v.patientName,
+        csv: `${v.start || "時刻なし"} 同行職員2：${v.companion2Name}`,
+        note: `CSV ${v.line}行目`,
+      },
     });
   }
 
@@ -176,22 +197,26 @@ export function runAssignmentChecks(input: {
   for (const { label, text } of input.answerTexts) {
     const lines = text.split(/\r?\n/).filter((l) => UNASSIGNED_RE.test(l));
     for (const l of lines) {
-      problems.push({ kind: "ai_mentions_unassigned", message: `${label}の回答に未割当ての記載があります：${l.trim()}` });
+      problems.push({
+        kind: "ai_mentions_unassigned",
+        message: `${label}の回答に未割当ての記載があります：${l.trim()}`,
+        detail: { ai: `${label}：${l.trim()}` },
+      });
     }
   }
   if (input.aiAssignments.length === 0) {
     problems.push({ kind: "ai_empty", message: "②の回答から【職員名】のリストを読み取れませんでした" });
   }
   for (const l of input.unparsedLines) {
-    problems.push({ kind: "unparsed_line", message: `解析できない行があります：${l}` });
+    problems.push({ kind: "unparsed_line", message: `解析できない行があります：${l}`, detail: { ai: l } });
   }
 
   // --- マスタ照合（プレビューの未マッチ） ---
   for (const n of input.unmatchedUserNames) {
-    problems.push({ kind: "unmatched_user", message: `職員がダッシュボードに見つかりません：${n}` });
+    problems.push({ kind: "unmatched_user", message: `職員がダッシュボードに見つかりません：${n}`, detail: { staffName: n } });
   }
   for (const n of input.unmatchedPatientNames) {
-    problems.push({ kind: "unmatched_patient", message: `利用者がダッシュボードに見つかりません：${n}` });
+    problems.push({ kind: "unmatched_patient", message: `利用者がダッシュボードに見つかりません：${n}`, detail: { patientName: n } });
   }
 
   // --- CSVから計算した正解との突き合わせ ---
@@ -211,6 +236,11 @@ export function runAssignmentChecks(input: {
       problems.push({
         kind: "missing_staff",
         message: `職員が回答から抜けています：${e.staffName}（${e.visits.length}件：${e.visits.map((v) => v.patientName).join("、")}）`,
+        detail: {
+          staffName: e.staffName,
+          ai: "なし",
+          csv: `${e.visits.length}件：${e.visits.map((v) => `${v.patientName} ${v.start}`).join("、")}`,
+        },
       });
       continue;
     }
@@ -224,6 +254,7 @@ export function runAssignmentChecks(input: {
         problems.push({
           kind: "missing_visit",
           message: `${e.staffName}：${ev.patientName}さん（${ev.start}）が回答にありません`,
+          detail: { staffName: e.staffName, patientName: ev.patientName, ai: "なし", csv: `${ev.start} の訪問` },
         });
         continue;
       }
@@ -241,6 +272,13 @@ export function runAssignmentChecks(input: {
           message:
             `${e.staffName}：${ev.patientName}さんの次回訪問が違います（AI：${fmtNext(hit.v.nextVisitDate, aiTime)} ／ CSV：${fmtNext(ev.nextVisitDate, ev.nextVisitTime)}）` +
             (ev.nextIsUnassigned ? "※CSVの次回予定は担当職員が未設定です" : ""),
+          detail: {
+            staffName: e.staffName,
+            patientName: ev.patientName,
+            ai: fmtNext(hit.v.nextVisitDate, aiTime),
+            csv: fmtNext(ev.nextVisitDate, ev.nextVisitTime),
+            ...(ev.nextIsUnassigned ? { note: "CSVの次回予定は担当職員が未設定です" } : {}),
+          },
         });
       }
     }
@@ -248,6 +286,12 @@ export function runAssignmentChecks(input: {
       problems.push({
         kind: "extra_visit",
         message: `${ai.userName}：${x.v.patientName}さんはCSVの対象日の訪問にありません`,
+        detail: {
+          staffName: ai.userName,
+          patientName: x.v.patientName,
+          ai: `訪問あり（次回 ${fmtNext(x.v.nextVisitDate, x.v.nextVisitTime || "")}）`,
+          csv: "対象日の訪問なし",
+        },
       });
     }
     const sorted = [...pairedAiOrder].sort((a, b) => a - b);
@@ -255,6 +299,11 @@ export function runAssignmentChecks(input: {
       problems.push({
         kind: "order_mismatch",
         message: `${e.staffName}：訪問順が開始時刻順になっていません（CSV：${e.visits.map((v) => `${v.patientName} ${v.start}`).join(" → ")}）`,
+        detail: {
+          staffName: e.staffName,
+          ai: pairedAiOrder.map((i) => ai.visits[i].patientName).join(" → "),
+          csv: e.visits.map((v) => `${v.patientName} ${v.start}`).join(" → "),
+        },
       });
     }
   }
@@ -263,6 +312,11 @@ export function runAssignmentChecks(input: {
       problems.push({
         kind: "extra_staff",
         message: `CSVでは対象日に訪問がない職員が回答に含まれています：${ai.userName}（${ai.visits.length}件）`,
+        detail: {
+          staffName: ai.userName,
+          ai: `${ai.visits.length}件：${ai.visits.map((v) => v.patientName).join("、")}`,
+          csv: "対象日の訪問なし",
+        },
       });
     }
   }

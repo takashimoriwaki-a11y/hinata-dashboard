@@ -21,6 +21,8 @@ import {
 import { computeExpectedAssignments, runAssignmentChecks, type CheckProblem } from "../shared/visitAssignChecks";
 import {
   decideAutoAssign,
+  problemDetails,
+  RUN_LOG_DETAILS_MAX,
   summarizeProblems,
   type AutoAssignDecision,
   type RunLogEntry,
@@ -230,6 +232,8 @@ export async function finalizeAutoAssign(input: {
     visitCount: input.preview.stats.totalVisits,
     problemCount: input.problems.length,
     reasons: summarizeProblems(input.problems),
+    ...(input.problems.length > 0 ? { details: problemDetails(input.problems) } : {}),
+    ...(input.problems.length > RUN_LOG_DETAILS_MAX ? { detailsOmitted: input.problems.length - RUN_LOG_DETAILS_MAX } : {}),
     ...(input.ranBy ? { ranBy: input.ranBy } : {}),
   };
   if (decision !== "confirm") {

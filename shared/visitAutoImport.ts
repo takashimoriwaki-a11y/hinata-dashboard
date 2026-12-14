@@ -206,6 +206,10 @@ export function autoImportStopLog(input: {
   nowMs: number;
   autoConfirm: boolean;
   reason: RunReason;
+  /** 止めた理由の説明（期間チェックの内容など。画面の詳細に出す） */
+  detail?: string;
+  /** 実行者（既定は「自動取込」） */
+  ranBy?: string;
 }): RunLogEntry {
   return {
     date: input.targetDate,
@@ -216,6 +220,7 @@ export function autoImportStopLog(input: {
     visitCount: 0,
     problemCount: 1,
     reasons: [input.reason],
-    ranBy: AUTO_IMPORT_RAN_BY,
+    details: [{ kind: input.reason.kind, label: input.reason.label, message: input.detail ?? input.reason.label }],
+    ranBy: input.ranBy ?? AUTO_IMPORT_RAN_BY,
   };
 }

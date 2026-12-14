@@ -14,9 +14,16 @@ import {
   selectEveningCsv,
   shouldRunAutoImport,
 } from "../shared/visitAutoImport";
-import type { RunLogEntry } from "../shared/visitAutoAssignRun";
+import { appendRunLog, type RunLogEntry } from "../shared/visitAutoAssignRun";
 import { handleZestCsvInbox, inboxKeyMatches } from "./visitAssignInbox";
-import { runVisitAutoImportIfDue, type AutoImportDeps } from "./visitAutoImport";
+import {
+  __resetAutoImportLockForTest,
+  getLastManualRerun,
+  runVisitAutoImportIfDue,
+  runVisitAutoImportNow,
+  startVisitAutoImportNow,
+  type AutoImportDeps,
+} from "./visitAutoImport";
 import { runAutoAssignStep1, runAutoAssignStep2, type AutoAssignDeps } from "./visitAutoAssignRunner";
 import {
   buildSourceMessage,
@@ -396,6 +403,162 @@ describe("自動取込（19:40）", () => {
     const t = formatAutoImportChat({ kind: "missing_csv", targetDate: TARGET, time: { h: 19, m: 40 } });
     expect(t).toContain("19:40");
     expect(t).toContain("18:45");
+  });
+});
+
+// ===== 停止理由の詳細 =====
+const MISMATCH_ANSWER = "【森本智保】\n［田中花子］次回訪問日時12月20日10時00分";
+
+describe("停止理由の詳細（管理画面用）", () => {
+  it("次回訪問の違いで止めたとき、利用者名・担当職員・①②の値・CSVの値を実行記録に残す", async () => {
+    const t = makeDeps({ inbox: [evening], answer: MISMATCH_ANSWER });
+    await runVisitAutoImportIfDue(t.deps);
+    const log = t.logs[0];
+    expect(log).toMatchObject({ outcome: "stopped", problemCount: 1 });
+    expect(log.details).toEqual([
+      expect.objectContaining({
+        kind: "next_visit_mismatch",
+        label: "次回訪問の違い（CSVとの差）",
+        patientName: "田中花子",
+        staffName: "森本智保",
+        ai: "12/20 10:00",
+        csv: "12/16 10:00",
+      }),
+    ]);
+    // reasons（Chatにも使う）には氏名を入れない
+    expect(JSON.stringify(log.reasons)).not.toMatch(/田中|花子|森本|智保/);
+  });
+
+  it("詳細があってもChatの文面は今と同じで、氏名は入らない", async () => {
+    const t = makeDeps({ inbox: [evening], answer: MISMATCH_ANSWER });
+    await runVisitAutoImportIfDue(t.deps);
+    expect(t.chats).toHaveLength(1);
+    expect(t.chats[0]).toBe(
+      formatAutoImportChat({
+        kind: "stopped",
+        targetDate: TARGET,
+        time: { h: 19, m: 40 },
+        reasons: [{ label: "次回訪問の違い（CSVとの差）", count: 1 }],
+      }),
+    );
+    for (const name of ["田中", "花子", "森本", "智保", "西原", "12/20"]) expect(t.chats[0]).not.toContain(name);
+  });
+
+  it("サーバーログに氏名を出さない", async () => {
+    const spies = [vi.spyOn(console, "log"), vi.spyOn(console, "error"), vi.spyOn(console, "warn")].map((s) =>
+      s.mockImplementation(() => {}),
+    );
+    try {
+      const t = makeDeps({ inbox: [evening], answer: MISMATCH_ANSWER });
+      await runVisitAutoImportIfDue(t.deps);
+      const out = spies.flatMap((s) => s.mock.calls.map((c) => c.map(String).join(" "))).join("\n");
+      for (const name of ["田中", "花子", "森本", "智保", "西原"]) expect(out).not.toContain(name);
+    } finally {
+      spies.forEach((s) => s.mockRestore());
+    }
+  });
+
+  it("CSVの期間で止めたときも、理由の説明を詳細に残す", async () => {
+    const t = makeDeps({
+      inbox: [{ id: 9, fileName: "events_20261214-20261220_x.csv", receivedAt: at("19:31"), body: EVENING_BYTES }],
+    });
+    await runVisitAutoImportIfDue(t.deps);
+    expect(t.logs[0].details?.[0]).toMatchObject({ kind: "auto_import_csv_period", label: "CSVの期間が合わない" });
+    expect(t.logs[0].details?.[0].message).toContain("14日後");
+  });
+
+  it("氏名を含む詳細は7日を過ぎた記録から消す（件数と理由の種類は残す）", () => {
+    const now = at("19:40");
+    const old: RunLogEntry = {
+      date: "2026-12-01",
+      ranAt: new Date(now - 8 * 86400000).toISOString(),
+      outcome: "stopped",
+      autoConfirm: true,
+      staffCount: 1,
+      visitCount: 1,
+      problemCount: 1,
+      reasons: [{ kind: "next_visit_mismatch", label: "次回訪問の違い（CSVとの差）", count: 1 }],
+      details: [{ kind: "next_visit_mismatch", label: "x", message: "田中花子", patientName: "田中花子" }],
+    };
+    const fresh: RunLogEntry = { ...old, date: TARGET, ranAt: new Date(now).toISOString() };
+    const next = appendRunLog([old], fresh, 60, now);
+    expect(next[0].details).toHaveLength(1);
+    expect(next[1].details).toBeUndefined();
+    expect(next[1].reasons).toEqual(old.reasons);
+  });
+});
+
+// ===== 受信済みCSVで今すぐ再実行 =====
+describe("受信済みCSVで今すぐ再実行", () => {
+  const ADMIN = { id: 7, name: "管理者A" };
+
+  it("最後に受け取ったCSVで19:40と同じ処理を行い、実行者・assignedByは押した人。Chatは送らない", async () => {
+    const t = makeDeps({ inbox: [noon, evening], now: at("21:00") });
+    const r = await runVisitAutoImportNow(t.deps, ADMIN);
+    expect(r).toMatchObject({ status: "confirmed", targetDate: TARGET, chatSent: false });
+    expect(t.replaced).toEqual([{ date: TARGET, by: ADMIN }]);
+    expect(t.logs[0]).toMatchObject({ outcome: "confirmed", ranBy: "管理者A" });
+    expect(t.chats).toEqual([]);
+    // 19:40 の「今日は実行した」には触らない
+    expect(t.getLastRun()).toBeNull();
+  });
+
+  it("確定済みの日は上書きしない（Geminiも呼ばない）", async () => {
+    const t = makeDeps({ inbox: [evening], assigned: [TARGET], now: at("21:00") });
+    const r = await runVisitAutoImportNow(t.deps, ADMIN);
+    expect(r).toMatchObject({ status: "already_assigned", targetDate: TARGET });
+    expect(t.replaced).toEqual([]);
+    expect(t.geminiCalls).toHaveLength(0);
+    expect(t.chats).toEqual([]);
+  });
+
+  it("問題があれば止めて、詳細を押した人の名前で残す（Chatは送らない）", async () => {
+    const t = makeDeps({ inbox: [evening], answer: MISMATCH_ANSWER, now: at("21:00") });
+    const r = await runVisitAutoImportNow(t.deps, ADMIN);
+    expect(r.status).toBe("stopped");
+    expect(t.replaced).toEqual([]);
+    expect(t.logs[0]).toMatchObject({ outcome: "stopped", ranBy: "管理者A" });
+    expect(t.logs[0].details?.[0]).toMatchObject({ patientName: "田中花子", ai: "12/20 10:00", csv: "12/16 10:00" });
+    expect(t.chats).toEqual([]);
+  });
+
+  it("18:45より前に受け取ったCSVでも、最後に受け取ったものを使う（期間が合わなければ止める）", async () => {
+    const t = makeDeps({ inbox: [noon], now: at("12:00") });
+    const r = await runVisitAutoImportNow(t.deps, ADMIN);
+    expect(r.status).toBe("period_stop");
+    expect(t.replaced).toEqual([]);
+    expect(t.logs[0]).toMatchObject({ outcome: "stopped", ranBy: "管理者A" });
+  });
+
+  it("受け取ったCSVがなければ何もしない", async () => {
+    const t = makeDeps({ inbox: [] });
+    expect((await runVisitAutoImportNow(t.deps, ADMIN)).status).toBe("no_inbox_csv");
+    expect(t.logs).toEqual([]);
+  });
+
+  it("実行中は二重に始めず、19:40の実行も待たせる", async () => {
+    __resetAutoImportLockForTest();
+    let open!: () => void;
+    const gate = new Promise<void>((res) => (open = res));
+    const t = makeDeps({
+      inbox: [evening],
+      now: at("21:00"),
+      gemini: async () => {
+        await gate;
+        return ANSWER;
+      },
+    });
+    expect(startVisitAutoImportNow(t.deps, ADMIN)).toEqual({ started: true });
+    expect(startVisitAutoImportNow(t.deps, ADMIN)).toEqual({ started: false });
+    // 19:40 は見送り、「今日は実行した」とは記録しない（次の1分でもう一度試す）
+    const scheduled = makeDeps({ inbox: [evening] });
+    expect((await runVisitAutoImportIfDue(scheduled.deps)).status).toBe("busy");
+    expect(scheduled.getLastRun()).toBeNull();
+    open();
+    await vi.waitFor(() => expect(getLastManualRerun()).toMatchObject({ status: "confirmed", ranBy: "管理者A" }));
+    expect(t.replaced).toEqual([{ date: TARGET, by: ADMIN }]);
+    // 終わればまた始められる
+    expect((await runVisitAutoImportIfDue(scheduled.deps)).status).toBe("confirmed");
   });
 });
 
