@@ -32,10 +32,17 @@
   - 氏名を含む詳細は7日を過ぎた記録から消す（`appendRunLog` → `dropOldRunLogDetails`）。1回あたり50件まで。
   - 画面の実行記録で、詳細のある行を押すと開く。
 - 「受信済みCSVで今すぐ再実行」（tRPC `rerunAutoImportNow`、`startVisitAutoImportNow`）
-  - 受け口で最後に受け取ったCSV（時刻は問わない）で、19:40 と同じ処理を1回実行する。対象日の決め方・停止条件・確定済みの日を上書きしないルールは同じ。
+  - 受け口で最後に受け取ったCSV（時刻は問わない）で、19:40 と同じ処理を1回実行する。停止条件・確定済みの日を上書きしないルールは同じ。
+  - 対象日だけは 19:40 と違う（`pickManualTargetDate`）：CSVの開始日（訪問がある最初の日）。今日（JST）以降なら実行（今日も含む。当日の朝に当日分をやり直せる）。今日より前なら「CSVが古いため止めました」を実行記録に残して止める。
+  - ①②のプロンプトに渡す「今日」は `promptBaseDayKey`（対象日が今日なら前日、明日以降なら本当の今日）。
+  - ボタンの横に押す前の対象日を出す（`autoAssignSettings` の `autoImport.rerunTarget`、`previewManualRerunTarget`）。
   - 実行記録の実行者と assignedBy は押した人。Chat は送らない。`visit_assign_auto_import_last_run` には触らない。
   - ①②は時間がかかるので裏で実行し、すぐ返す。実行中は画面が5秒ごとに読み直す。
   - 19:40 と再実行は同時に動かない（ロック）。19:40 が実行中にぶつかったら、その分は見送って次の1分で実行する。
+
+### 管理画面にCSVを手で入れる場合
+- 対象日の初期値は再実行ボタンと同じ決め方（CSVの開始日・今日以降。今日も選べる）。19:40 の自動取込とは別。
+- 対象日が今日のときは、実行前に確認ダイアログを出す。
 
 ### 共通の処理
 `server/visitAutoAssignRunner.ts` に処理をまとめている。画面の「ZEST CSVから自動作成」（tRPC の `prepareFromCsv` / `autoAssignStep1` / `autoAssignStep2`）と自動取込の両方がここを使う。

@@ -11,6 +11,8 @@ import {
   nextAutoImportRunAt,
   parseAutoImportEnabled,
   parseAutoImportTime,
+  pickManualTargetDate,
+  promptBaseDayKey,
   selectEveningCsv,
   shouldRunAutoImport,
 } from "../shared/visitAutoImport";
@@ -19,6 +21,7 @@ import { handleZestCsvInbox, inboxKeyMatches } from "./visitAssignInbox";
 import {
   __resetAutoImportLockForTest,
   getLastManualRerun,
+  previewManualRerunTarget,
   runVisitAutoImportIfDue,
   runVisitAutoImportNow,
   startVisitAutoImportNow,
@@ -559,6 +562,95 @@ describe("受信済みCSVで今すぐ再実行", () => {
     expect(t.replaced).toEqual([{ date: TARGET, by: ADMIN }]);
     // 終わればまた始められる
     expect((await runVisitAutoImportIfDue(scheduled.deps)).status).toBe("confirmed");
+  });
+});
+
+// ===== 再実行・手動CSVの対象日（CSVの開始日・今日以降）=====
+describe("再実行の対象日（CSVの開始日。今日も含む）", () => {
+  const ADMIN = { id: 7, name: "管理者A" };
+  // evening は 12/14（月）〜12/28 のCSV
+  const DAY_BEFORE = "2026-12-13";
+  const NEXT_DAY = "2026-12-15";
+
+  it("当日の朝（12/14 04:00）に12/14開始のCSVで再実行 → 対象日12/14で実行され、①には前日を「今日」として渡す", async () => {
+    const t = makeDeps({ inbox: [evening], now: at("04:00", TARGET) });
+    const r = await runVisitAutoImportNow(t.deps, ADMIN);
+    expect(r).toMatchObject({ status: "confirmed", targetDate: TARGET });
+    expect(t.replaced).toEqual([{ date: TARGET, by: ADMIN }]);
+    const first = t.geminiCalls[0][0].text;
+    expect(first).toContain(`（CSVの日付列では ${TARGET}）`);
+    expect(first).toMatch(/今日の日付：【2026年12月13日/);
+  });
+
+  it("前日夜（12/13 21:00）に12/14開始のCSVで再実行 → 対象日12/14", async () => {
+    const t = makeDeps({ inbox: [evening], now: at("21:00", DAY_BEFORE) });
+    const r = await runVisitAutoImportNow(t.deps, ADMIN);
+    expect(r).toMatchObject({ status: "confirmed", targetDate: TARGET });
+    expect(t.geminiCalls[0][0].text).toMatch(/今日の日付：【2026年12月13日/);
+  });
+
+  it("開始日が昨日のCSV → 「CSVが古いため止めました」と実行記録に残して止まる（Geminiは呼ばない）", async () => {
+    const t = makeDeps({ inbox: [evening], now: at("09:00", NEXT_DAY) });
+    const r = await runVisitAutoImportNow(t.deps, ADMIN);
+    expect(r).toMatchObject({ status: "stale_csv", targetDate: TARGET, chatSent: false });
+    expect(t.geminiCalls).toHaveLength(0);
+    expect(t.replaced).toEqual([]);
+    expect(t.logs).toHaveLength(1);
+    expect(t.logs[0]).toMatchObject({ outcome: "stopped", ranBy: "管理者A", date: NEXT_DAY });
+    expect(t.logs[0].reasons[0]).toMatchObject({ kind: "auto_import_csv_stale", label: "CSVが古いため止めました" });
+    expect(t.chats).toEqual([]);
+  });
+
+  it("当日の朝でも、対象日が確定済みなら上書きせず止まる", async () => {
+    const t = makeDeps({ inbox: [evening], now: at("04:00", TARGET), assigned: [TARGET] });
+    const r = await runVisitAutoImportNow(t.deps, ADMIN);
+    expect(r).toMatchObject({ status: "already_assigned", targetDate: TARGET });
+    expect(t.geminiCalls).toHaveLength(0);
+    expect(t.replaced).toEqual([]);
+  });
+
+  it("19:40の自動取込の対象日は変わらない（今日より後の最初の訪問日）", async () => {
+    // 12/14 19:31 に 12/14 開始のCSVが届いても、19:40 は今日（12/14）を対象にしない
+    const sameDay: Inbox = { id: 3, fileName: EVENING_FILE, receivedAt: at("19:31", TARGET), body: EVENING_BYTES };
+    const t = makeDeps({ inbox: [sameDay], now: at("19:40", TARGET) });
+    const r = await runVisitAutoImportIfDue(t.deps);
+    expect(r).toMatchObject({ status: "period_stop", targetDate: "2026-12-16" });
+    expect(t.replaced).toEqual([]);
+    // 前日夜の通常のケースはこれまでどおり
+    const normal = makeDeps({ inbox: [evening] });
+    expect(await runVisitAutoImportIfDue(normal.deps)).toMatchObject({ status: "confirmed", targetDate: TARGET });
+    expect(normal.geminiCalls[0][0].text).toMatch(/今日の日付：【2026年12月11日/);
+  });
+
+  it("押す前の対象日の下見：当日・確定済み・古いCSV・CSVなし", async () => {
+    expect(await previewManualRerunTarget(makeDeps({ inbox: [evening] }).deps, at("04:00", TARGET))).toEqual({
+      status: "ok",
+      date: TARGET,
+      alreadyAssigned: false,
+    });
+    expect(
+      await previewManualRerunTarget(makeDeps({ inbox: [evening], assigned: [TARGET] }).deps, at("04:00", TARGET)),
+    ).toMatchObject({ status: "ok", date: TARGET, alreadyAssigned: true });
+    expect(await previewManualRerunTarget(makeDeps({ inbox: [evening] }).deps, at("09:00", NEXT_DAY))).toMatchObject({
+      status: "stale",
+      date: TARGET,
+    });
+    expect(await previewManualRerunTarget(makeDeps({ inbox: [] }).deps, at("09:00", NEXT_DAY))).toMatchObject({ status: "no_csv" });
+  });
+
+  it("pickManualTargetDate / promptBaseDayKey", () => {
+    const dates = [
+      { date: "2026-12-14", count: 0 },
+      { date: "2026-12-15", count: 3 },
+      { date: "2026-12-16", count: 2 },
+    ];
+    expect(pickManualTargetDate(dates, "2026-12-15")).toEqual({ kind: "ok", date: "2026-12-15" });
+    expect(pickManualTargetDate(dates, "2026-12-14")).toEqual({ kind: "ok", date: "2026-12-15" });
+    expect(pickManualTargetDate(dates, "2026-12-16")).toEqual({ kind: "stale", date: "2026-12-15" });
+    expect(pickManualTargetDate([{ date: "2026-12-15", count: 0 }], "2026-12-15")).toEqual({ kind: "none" });
+    expect(promptBaseDayKey("2026-12-15", "2026-12-15")).toBe("2026-12-14");
+    expect(promptBaseDayKey("2026-12-15", "2026-12-14")).toBe("2026-12-14");
+    expect(promptBaseDayKey("2026-12-17", "2026-12-15")).toBe("2026-12-15");
   });
 });
 

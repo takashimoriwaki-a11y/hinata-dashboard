@@ -150,6 +150,37 @@ export function checkCsvPeriod(input: {
   return null;
 }
 
+/**
+ * 手動の実行（「受信済みCSVで今すぐ再実行」と、管理画面にCSVを手で入れる場合）の対象日の決め方。
+ * 19:40 の自動取込（今日より後で訪問がある最初の日）とは別で、当日の朝に当日分をやり直せるようにする。
+ * - 対象日＝CSVの開始日（CSVに訪問がある最初の日）
+ * - その日が今日（JST）以降なら ok（今日も含む）
+ * - 今日より前なら stale（CSVが古い）
+ * - 訪問がなければ none
+ */
+export type ManualTarget =
+  | { kind: "ok"; date: string }
+  | { kind: "stale"; date: string }
+  | { kind: "none" };
+
+export function pickManualTargetDate(
+  dates: ReadonlyArray<{ date: string; count: number }>,
+  todayKey: string,
+): ManualTarget {
+  const first = dates.filter((d) => d.count > 0).map((d) => d.date).sort()[0];
+  if (!first) return { kind: "none" };
+  return first >= todayKey ? { kind: "ok", date: first } : { kind: "stale", date: first };
+}
+
+/**
+ * ①②のプロンプトに渡す「今日」。プロンプトは「今日」と「明日（対象日）」の形で書かれているため、
+ * 対象日が今日のとき（当日の朝のやり直し）は前日を「今日」として渡す。対象日が明日以降なら本当の今日のまま。
+ */
+export function promptBaseDayKey(targetDate: string, todayKey: string): string {
+  const dayBefore = addDaysKey(targetDate, -1);
+  return dayBefore < todayKey ? dayBefore : todayKey;
+}
+
 /** 「M/D（曜）」 */
 export function shortJpDate(key: string): string {
   const [y, m, d] = key.split("-").map(Number);

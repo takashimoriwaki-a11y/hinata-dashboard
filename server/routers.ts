@@ -1523,7 +1523,8 @@ import {
   listVisitAssignCsvInbox,
 } from "./db";
 import { createAutoAssignDeps, createAutoImportDeps, getAutoImportTime } from "./visitAutoAssignDeps";
-import { getAutoImportRunning, getLastManualRerun, startVisitAutoImportNow } from "./visitAutoImport";
+import { getAutoImportRunning, getLastManualRerun, previewManualRerunTarget, startVisitAutoImportNow } from "./visitAutoImport";
+import { pickManualTargetDate, promptBaseDayKey } from "../shared/visitAutoImport";
 import { loadZestCsvForAutoAssign, runAutoAssignStep1, runAutoAssignStep2 } from "./visitAutoAssignRunner";
 import { formatHm, nextAutoImportRunAt } from "../shared/visitAutoImport";
 import { getNextVisitDay } from "../shared/visitDays";
@@ -2456,6 +2457,18 @@ async function logAutoAssignError(targetDate: string, e: unknown, userName: stri
     error: message.slice(0, 200),
     ...(userName ? { ranBy: userName } : {}),
   }).catch((err) => console.error("[VisitAutoAssign] 実行記録の保存に失敗:", err));
+}
+
+/**
+ * 管理画面にCSVを手で入れて①②を実行するときの「今日」（プロンプトに渡す基準日）。
+ * 対象日は今日以降（今日も可）。当日分のやり直しでは前日を「今日」として渡す。
+ */
+function manualPromptBaseDay(targetDate: string): string {
+  const todayKey = getTodayJstKey();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate) || targetDate < todayKey) {
+    throw new ZestCsvError("対象日は今日以降を指定してください");
+  }
+  return promptBaseDayKey(targetDate, todayKey);
 }
 
 export const appRouter = router({
@@ -3555,10 +3568,16 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
         }),
       ]);
       const time = getAutoImportTime();
+      // 再実行ボタンの対象日（押す前に画面に出す。CSVの開始日・今日以降）
+      const rerunTarget = await previewManualRerunTarget(createAutoImportDeps(), Date.now()).catch((e) => {
+        console.error("[VisitAutoImport] 再実行の対象日の下見に失敗:", e instanceof Error ? e.message : e);
+        return null;
+      });
       return {
         autoConfirm,
         runLog,
         autoImport: {
+          rerunTarget,
           enabled: autoImport,
           time: formatHm(time),
           nextRunAt: nextAutoImportRunAt({ nowMs: Date.now(), time, lastRunKey: lastRun }),
@@ -3644,7 +3663,15 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
             `[VisitAssign] prepareFromCsv ${input.fileName ?? ""}: ${analysis.encoding} rows=${analysis.rowCount} ` +
             `skipped=${analysis.skippedRowCount} past=${analysis.pastRowCount} suggested=${analysis.suggestedDate}`
           );
-          return { todayKey, ...analysis };
+          // 手で入れたCSVの対象日：CSVの開始日（今日以降。当日分もやり直せる）。19:40 の自動取込とは別の決め方
+          const manual = pickManualTargetDate(analysis.dates, todayKey);
+          return {
+            todayKey,
+            ...analysis,
+            suggestedDate: manual.kind === "ok" ? manual.date : null,
+            /** CSVの開始日が今日より前のとき、その日（画面で「CSVが古い」と出す） */
+            staleStartDate: manual.kind === "stale" ? manual.date : null,
+          };
         } catch (e) {
           if (e instanceof ZestCsvError) {
             throw new TRPCError({ code: "BAD_REQUEST", message: e.message });
@@ -3668,7 +3695,7 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
         try {
           return await runAutoAssignStep1(createAutoAssignDeps(), {
             bytes: new Uint8Array(Buffer.from(input.csvBase64, "base64")),
-            todayKey: getTodayJstKey(),
+            todayKey: manualPromptBaseDay(input.targetDate),
             targetDate: input.targetDate,
           });
         } catch (e) {
@@ -3697,7 +3724,7 @@ JSON配列で返す。各要素は { patientName: string, nextVisitDate: string,
           // ②の実行・照合・確定判断（自動取込と同じ関数）
           const { logEntry: _logEntry, ...r2 } = await runAutoAssignStep2(createAutoAssignDeps(), {
             bytes: new Uint8Array(Buffer.from(input.csvBase64, "base64")),
-            todayKey: getTodayJstKey(),
+            todayKey: manualPromptBaseDay(input.targetDate),
             targetDate: input.targetDate,
             answer1: input.answer1,
             ranBy: ctx.user.name ?? undefined,

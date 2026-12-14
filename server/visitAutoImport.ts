@@ -10,10 +10,12 @@
  *
  * 管理画面の「受信済みCSVで今すぐ再実行」（runVisitAutoImportNow）も同じ処理を使う。
  * そのときは受け口で最後に受け取ったCSVを使い、実行者は押した人、Chat は送らない（結果は画面に出す）。
+ * 再実行の対象日だけは 19:40 と決め方が違う：CSVの開始日（今日以降。当日の朝に当日分をやり直せる）。
+ * 停止条件・確定済みの日は上書きしないルールは同じ。
  *
  * DB・Gemini・Chat は deps で受け取る（テストで差し替えるため）。
  */
-import { ZestCsvError } from "../shared/zestCsv";
+import { analyzeZestCsv, ZestCsvError } from "../shared/zestCsv";
 import { summarizeProblems, type RunLogEntry } from "../shared/visitAutoAssignRun";
 import {
   AUTO_IMPORT_RAN_BY,
@@ -21,6 +23,8 @@ import {
   checkCsvPeriod,
   formatAutoImportChat,
   jstDateKey,
+  pickManualTargetDate,
+  promptBaseDayKey,
   selectEveningCsv,
   shouldRunAutoImport,
   type InboxCsvMeta,
@@ -57,6 +61,8 @@ export type AutoImportStatus =
   | "stopped"
   | "trial"
   | "error"
+  /** 再実行ボタン：CSVの開始日が今日より前（CSVが古い） */
+  | "stale_csv"
   /** 別の実行（19:40 または再実行ボタン）が動いている */
   | "busy"
   /** 再実行ボタン：受け口にCSVが1つもない */
@@ -72,6 +78,12 @@ type RunOptions = {
   assignedBy: { id: number; name: string };
   /** 止まった・エラーのとき Chat へ送るか */
   notify: boolean;
+  /**
+   * 対象日の決め方
+   * - next_visit_day：19:40 の自動取込。今日より後で訪問がある最初の日
+   * - csv_start：再実行ボタン。CSVの開始日（今日以降。今日も含む）
+   */
+  targetMode: "next_visit_day" | "csv_start";
 };
 
 /** 19:40 の自動取込と再実行ボタンが同時に動かないようにする */
@@ -138,6 +150,7 @@ export async function runVisitAutoImportIfDue(deps: AutoImportDeps, opts: { forc
     ranBy: AUTO_IMPORT_RAN_BY,
     assignedBy: AUTO_IMPORT_ASSIGNED_BY,
     notify: true,
+    targetMode: "next_visit_day",
   };
   const r = await withLock(AUTO_IMPORT_RAN_BY, nowMs, () => runVisitAutoImport(deps, nowMs, todayKey, opts19));
   return r ?? { status: "busy", chatSent: false };
@@ -151,7 +164,8 @@ export function selectLatestCsv<T extends InboxCsvMeta>(rows: readonly T[]): T |
 
 /**
  * 管理画面の「受信済みCSVで今すぐ再実行」。受け口で最後に受け取ったCSVで、19:40 と同じ処理を今すぐ1回実行する。
- * 対象日の決め方・停止条件・確定済みの日は上書きしないルールは 19:40 と同じ。
+ * 対象日はCSVの開始日（今日以降なら実行。今日より前なら「CSVが古い」で止める）。19:40 とはここだけ違う。
+ * 停止条件・確定済みの日は上書きしないルールは 19:40 と同じ。
  * 実行記録の実行者・割当ての assignedBy は押した人。Chat は送らない（結果は画面の実行記録に出す）。
  * 19:40 の「今日は実行した」の記録や自動取込のオン/オフには関係しない。
  */
@@ -161,7 +175,13 @@ export async function runVisitAutoImportNow(
 ): Promise<AutoImportResult> {
   const nowMs = deps.nowMs();
   const todayKey = jstDateKey(nowMs);
-  const opts: RunOptions = { pickCsv: selectLatestCsv, ranBy: user.name, assignedBy: user, notify: false };
+  const opts: RunOptions = {
+    pickCsv: selectLatestCsv,
+    ranBy: user.name,
+    assignedBy: user,
+    notify: false,
+    targetMode: "csv_start",
+  };
   const r = await withLock(user.name, nowMs, async () => {
     if (!selectLatestCsv(await deps.listInbox())) return { status: "no_inbox_csv" as const, chatSent: false };
     return runVisitAutoImport(deps, nowMs, todayKey, opts);
@@ -208,7 +228,25 @@ async function runVisitAutoImport(
     console.log(
       `[VisitAutoImport] ${todayKey} CSV#${csv.id} 受信=${new Date(csv.receivedAt).toISOString()} rows=${analysis.rowCount} suggested=${analysis.suggestedDate}`,
     );
-    if (!analysis.suggestedDate) {
+    if (opts.targetMode === "csv_start") {
+      // 再実行ボタン：対象日＝CSVの開始日（今日以降）
+      const t = pickManualTargetDate(analysis.dates, todayKey);
+      if (t.kind !== "ok") {
+        const reason =
+          t.kind === "stale"
+            ? { kind: "auto_import_csv_stale", label: "CSVが古いため止めました", count: 1 }
+            : { kind: "auto_import_no_target", label: "CSVに訪問がない", count: 1 };
+        const detail =
+          t.kind === "stale" ? `CSVの開始日（${t.date}）が今日（${todayKey}）より前です` : "CSVに訪問がありません";
+        console.log(`[VisitAutoImport] 再実行 ${todayKey} 止めます：${detail}`);
+        await addLog(
+          deps,
+          autoImportStopLog({ targetDate: todayKey, nowMs, autoConfirm: await deps.getAutoConfirm(), reason, detail, ranBy: opts.ranBy }),
+        );
+        return { status: t.kind === "stale" ? "stale_csv" : "no_target", targetDate: t.kind === "stale" ? t.date : undefined, chatSent: false };
+      }
+      targetDate = t.date;
+    } else if (!analysis.suggestedDate) {
       const next = await deps.getNextVisitDay(todayKey);
       if (await deps.hasAssignments(next)) return { status: "missing_csv_already_assigned", targetDate: next, chatSent: false };
       const reason = { kind: "auto_import_no_target", label: "CSVに今日より後の訪問がない", count: 1 };
@@ -218,8 +256,9 @@ async function runVisitAutoImport(
       );
       const chatSent = await sendChat(deps, opts, formatAutoImportChat({ kind: "stopped", targetDate: next, time: deps.time, reasons: [reason] }));
       return { status: "no_target", targetDate: next, chatSent };
+    } else {
+      targetDate = analysis.suggestedDate;
     }
-    targetDate = analysis.suggestedDate;
 
     // 手作業（または先の実行）で確定した日は上書きしない。通知もしない
     if (await deps.hasAssignments(targetDate)) {
@@ -250,9 +289,10 @@ async function runVisitAutoImport(
       return { status: "period_stop", targetDate, chatSent };
     }
 
+    // ①②のプロンプトは「今日」「明日（対象日）」の形。当日分のやり直しでは前日を「今日」として渡す（19:40 は今日のまま）
     const r = await runAutoAssignAll(deps, {
       bytes,
-      todayKey,
+      todayKey: opts.targetMode === "csv_start" ? promptBaseDayKey(targetDate, todayKey) : todayKey,
       targetDate,
       ranBy: opts.ranBy,
       assignedBy: opts.assignedBy,
@@ -325,4 +365,33 @@ export function startVisitAutoImportNow(
       lastManualRerun = { status: "error", chatSent: false, ranBy: user.name, startedAt, finishedAt: deps.nowMs() };
     });
   return { started: true };
+}
+
+export type RerunTargetPreview = {
+  /** ok：実行できる / stale：CSVが古い / none：CSVに訪問がない / no_csv：受け取ったCSVがない / unreadable：読めない */
+  status: "ok" | "stale" | "none" | "no_csv" | "unreadable";
+  date: string | null;
+  /** 対象日が確定済み（押しても上書きしない） */
+  alreadyAssigned: boolean;
+};
+
+/** 再実行ボタンを押す前に、対象日を画面に出すための下見（DBには何も書かない） */
+export async function previewManualRerunTarget(
+  deps: Pick<AutoImportDeps, "listInbox" | "getInboxBody" | "hasAssignments">,
+  nowMs: number,
+): Promise<RerunTargetPreview> {
+  const todayKey = jstDateKey(nowMs);
+  const csv = selectLatestCsv(await deps.listInbox());
+  if (!csv) return { status: "no_csv", date: null, alreadyAssigned: false };
+  try {
+    const body = await deps.getInboxBody(csv.id);
+    if (!body) return { status: "unreadable", date: null, alreadyAssigned: false };
+    const { analysis } = analyzeZestCsv(new Uint8Array(Buffer.from(body, "base64")), { todayKey });
+    const t = pickManualTargetDate(analysis.dates, todayKey);
+    if (t.kind === "none") return { status: "none", date: null, alreadyAssigned: false };
+    if (t.kind === "stale") return { status: "stale", date: t.date, alreadyAssigned: false };
+    return { status: "ok", date: t.date, alreadyAssigned: await deps.hasAssignments(t.date) };
+  } catch {
+    return { status: "unreadable", date: null, alreadyAssigned: false };
+  }
 }

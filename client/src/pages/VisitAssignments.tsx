@@ -69,6 +69,28 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
 }
 
 /** 再実行ボタンの結果 → 表示文 */
+/** "2026-12-15" → "12/15(火)" */
+function formatShortDate(key: string): string {
+  const [y, m, d] = key.split("-").map(Number);
+  return `${m}/${d}(${"日月火水木金土"[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]})`;
+}
+
+/** 再実行ボタンの横に出す、押す前の対象日 */
+function describeRerunTarget(t: { status: string; date: string | null; alreadyAssigned: boolean }): string {
+  switch (t.status) {
+    case "ok":
+      return `対象日：${formatShortDate(t.date!)}${t.alreadyAssigned ? "（確定済みのため上書きしません）" : ""}`;
+    case "stale":
+      return `対象日なし：CSVが古いです（開始日 ${formatShortDate(t.date!)}）`;
+    case "none":
+      return "対象日なし：CSVに訪問がありません";
+    case "no_csv":
+      return "対象日なし：受け取ったCSVがありません";
+    default:
+      return "対象日：CSVを読めませんでした";
+  }
+}
+
 function describeRerunStatus(status: string): string {
   switch (status) {
     case "confirmed":
@@ -83,7 +105,9 @@ function describeRerunStatus(status: string): string {
     case "missing_csv_already_assigned":
       return "対象日は確定済みのため上書きしませんでした";
     case "no_target":
-      return "CSVに今日より後の訪問がありません";
+      return "CSVに訪問がありません";
+    case "stale_csv":
+      return "CSVが古いため止めました（CSVの開始日が今日より前）";
     case "no_inbox_csv":
       return "受け取ったCSVがありません";
     case "busy":
@@ -166,8 +190,10 @@ export default function VisitAssignments() {
         dateTouchedRef.current = true;
         setDate(data.suggestedDate);
         toast.success(`CSVを読み込みました（${data.rowCount}件）。対象日を ${data.suggestedDate} にしました`);
+      } else if (data.staleStartDate) {
+        toast.warning(`CSVが古いため対象日を選べません（CSVの開始日 ${data.staleStartDate} が今日より前です）`);
       } else {
-        toast.warning("CSVに明日以降の訪問が見つかりません");
+        toast.warning("CSVに訪問が見つかりません");
       }
     },
     onError: (err) => toast.error(`CSV読み込みエラー: ${err.message}`),
@@ -241,6 +267,7 @@ export default function VisitAssignments() {
     onError: (err) => toast.error(`再実行できませんでした: ${err.message}`),
   });
   const autoImportRunning = autoImport?.running ?? null;
+  const rerunTarget = autoImport?.rerunTarget ?? null;
   const prevRunningRef = useRef<boolean>(false);
   useEffect(() => {
     // 実行が終わったら、割当ての表示も読み直す
@@ -265,6 +292,12 @@ export default function VisitAssignments() {
     const csvBase64 = csvBase64Ref.current;
     if (!csvBase64 || !targetDayInCsv) return;
     const targetDate = date;
+    if (
+      csvSummary &&
+      targetDate === csvSummary.todayKey &&
+      !window.confirm(`対象日が今日（${targetDate}）です。当日分を${autoConfirm ? "やり直し、問題0件なら今の割当てを上書きします" : "試行します"}。よろしいですか？`)
+    )
+      return;
     if (autoConfirm) setPreviewData(null);
     let state: AutoState = { phase: "step1", targetDate };
     setAuto(state);
@@ -487,7 +520,7 @@ export default function VisitAssignments() {
                 {csvSummary.skippedRowCount > 0 && ` / 日付なし ${csvSummary.skippedRowCount}行を除外`}）
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {csvSummary.dates.filter((d) => d.isFuture).map((d) => {
+                {csvSummary.dates.filter((d) => d.date >= csvSummary.todayKey).map((d) => {
                   const [, m, dd] = d.date.split("-").map(Number);
                   const offDay = d.dow === 0 || d.dow === 6 || d.isHoliday;
                   const selected = d.date === date;
@@ -522,7 +555,13 @@ export default function VisitAssignments() {
               </div>
               {csvSummary.suggestedDate && (
                 <p className="text-xs text-muted-foreground">
-                  対象日は「今日より後で訪問がある最初の日」を自動で選んでいます（土日祝も訪問があれば対象）。
+                  対象日は「CSVの開始日（今日以降・今日も可）」を自動で選んでいます。当日の朝に当日分をやり直せます。
+                  19:40の自動取込（今日より後で訪問がある最初の日）とは別の決め方です。
+                </p>
+              )}
+              {csvSummary.staleStartDate && (
+                <p className="text-xs text-red-600 dark:text-red-400">
+                  CSVが古いため対象日を自動で選んでいません（CSVの開始日 {csvSummary.staleStartDate} が今日より前です）。
                 </p>
               )}
               {csvSummary.missingColumns.length > 0 && (
@@ -584,6 +623,7 @@ export default function VisitAssignments() {
                 if (
                   !window.confirm(
                     `受け口で最後に受け取ったCSV（${formatJstDateTime(autoImport?.lastReceivedAt)}受信）で、` +
+                      `${rerunTarget?.date ? `対象日 ${formatShortDate(rerunTarget.date)} の` : ""}` +
                       `${autoImport?.time ?? "19:40"}と同じ処理（①②→照合→問題0件なら確定）を今すぐ1回実行します。\n` +
                       "確定済みの日は上書きしません。Chatへの通知はしません。よろしいですか？",
                   )
@@ -599,6 +639,15 @@ export default function VisitAssignments() {
               )}
               受信済みCSVで今すぐ再実行
             </Button>
+            {rerunTarget && (
+              <span
+                className={`text-xs font-semibold ${
+                  rerunTarget.status === "ok" && !rerunTarget.alreadyAssigned ? "" : "text-red-600 dark:text-red-400"
+                }`}
+              >
+                {describeRerunTarget(rerunTarget)}
+              </span>
+            )}
             <span className="text-xs text-muted-foreground">
               {autoImportRunning
                 ? `実行中（${autoImportRunning.ranBy}・${formatJstDateTime(autoImportRunning.startedAt)}開始）…`
@@ -606,7 +655,7 @@ export default function VisitAssignments() {
                   ? `前回の再実行：${describeRerunStatus(autoImport.lastManualRerun.status)}` +
                     `${autoImport.lastManualRerun.targetDate ? `（対象日 ${autoImport.lastManualRerun.targetDate}）` : ""}` +
                     `・${autoImport.lastManualRerun.ranBy}・${formatJstDateTime(autoImport.lastManualRerun.finishedAt)}`
-                  : "対象日の決め方・止める条件・確定済みの日は上書きしないルールは自動取込と同じです"}
+                  : "対象日はCSVの開始日（今日以降・今日も可）。止める条件・確定済みの日は上書きしないルールは自動取込と同じです"}
             </span>
           </div>
 
