@@ -26,6 +26,11 @@
    - 実行した日は `app_settings` の `visit_assign_auto_import_last_run` に記録する。再起動しても同じ日に二重には動かない。19:40 を過ぎて再起動した場合は、23:00 までなら追いかけて実行する。
 5. 20:00 の未登録リマインド（`scheduleVisitAssignReminder`）は安全網としてそのまま残す。
 
+### 次回訪問日時はCSVの値を正とする
+- 確定する次回訪問日時は、CSVから計算した値（`computeExpectedAssignments`）を使う。AI（①②）の値は比較にだけ使い、違っても止めない（`applyCsvNextVisits`）。19:40・再実行ボタン・画面の手動CSVのすべてに効く。
+- CSVから日時を計算できない訪問（期間内に次の予定がない・次の予定の開始時刻が空欄）は直さない。AIの値と食い違えば `next_visit_mismatch`（次回訪問の違い）で止める。
+- 直した件数は実行記録の `nextVisitCorrectedCount`、1件ごとの内容は `details`（`next_visit_corrected`）に残す。止める理由（`reasons`・`problemCount`）には数えない。補正して確定しても Chat は送らない。
+
 ### 停止理由の詳細と再実行ボタン
 - 実行記録（`app_settings` の `visit_assign_run_log`）の各回に `details`（問題ごとの種類・利用者名・担当職員・①②の値・CSVから計算した値）を残す。`reasons` と一行説明には氏名を入れない。
   - 詳細は管理画面（`autoAssignSettings`、管理者のみ）だけに返す。Chat とサーバーログには出さない。

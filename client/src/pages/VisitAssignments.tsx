@@ -23,7 +23,7 @@ import {
   type ComparableAssignment,
   type CompareResult,
 } from "@shared/visitAssignCompare";
-import { describeRunOutcome, type RunProblemDetail } from "@shared/visitAutoAssignRun";
+import { describeRunOutcome, NEXT_VISIT_CORRECTED_LABEL, type RunProblemDetail } from "@shared/visitAutoAssignRun";
 
 const DOW_LABELS = ["日", "月", "火", "水", "木", "金", "土"];
 
@@ -119,7 +119,20 @@ function describeRerunStatus(status: string): string {
   }
 }
 
-/** 実行記録の詳細（止めた理由を1件ずつ。氏名を含むため管理画面だけで表示する） */
+/** 次回訪問をCSVの値に直した件の一覧（止めた理由ではない） */
+function CorrectionList({ corrections }: { corrections?: Array<{ message: string }> }) {
+  if (!corrections || corrections.length === 0) return null;
+  return (
+    <div className="text-xs rounded-md p-3 bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-300">
+      <p className="font-semibold">{NEXT_VISIT_CORRECTED_LABEL}{corrections.length}件</p>
+      <ul className="space-y-0.5 list-disc pl-4 mt-1 max-h-48 overflow-y-auto">
+        {corrections.map((c, i) => <li key={i}>{c.message}</li>)}
+      </ul>
+    </div>
+  );
+}
+
+/** 実行記録の詳細（止めた理由と次回訪問の補正を1件ずつ。氏名を含むため管理画面だけで表示する） */
 function RunLogDetails({ details, omitted }: { details: RunProblemDetail[]; omitted?: number }) {
   const hasCompare = details.some((d) => d.ai !== undefined || d.csv !== undefined);
   return (
@@ -223,6 +236,8 @@ export default function VisitAssignments() {
     prompt2Title?: string;
     model?: string;
     problems?: Array<{ kind: string; message: string }>;
+    /** 次回訪問をCSVの値に直した件（止める理由ではない） */
+    corrections?: Array<{ message: string }>;
     error?: string;
     result?: { userCount: number; insertedCount: number };
     /** 試行モード：自動の結果（比較用） */
@@ -308,7 +323,7 @@ export default function VisitAssignments() {
 
       // ②の実行・照合・（自動確定オンで問題0件なら）確定までサーバーで行う
       const r2 = await step2Mutation.mutateAsync({ csvBase64, targetDate, answer1: r1.answer1 });
-      state = { ...state, answer2: r2.answer2, problems: r2.problems };
+      state = { ...state, answer2: r2.answer2, problems: r2.problems, corrections: r2.corrections };
       void utils.dailyVisitAssignments.autoAssignSettings.invalidate();
 
       // 試行モード：確定せず、手作業の割当てと比較する。
@@ -718,7 +733,7 @@ export default function VisitAssignments() {
 
               {auto.phase === "done" && auto.result && (
                 <div className="text-sm rounded-md p-3 bg-green-50 dark:bg-green-900/20 text-green-800 dark:text-green-300">
-                  ✅ {auto.targetDate} の訪問予定を {auto.result.userCount}名・{auto.result.insertedCount}件 割り当てました（チェック問題 0件）
+                  ✅ {auto.targetDate} の訪問予定を {auto.result.userCount}名・{auto.result.insertedCount}件 割り当てました（チェック問題 0件{auto.corrections?.length ? `／次回訪問補正 ${auto.corrections.length}件` : ""}）
                 </div>
               )}
 
@@ -800,6 +815,10 @@ export default function VisitAssignments() {
                 </div>
               )}
 
+              {(auto.phase === "done" || auto.phase === "trial" || auto.phase === "stopped") && (
+                <CorrectionList corrections={auto.corrections} />
+              )}
+
               {(auto.answer1 || auto.answer2) && (
                 <details className="text-xs">
                   <summary className="cursor-pointer text-muted-foreground">
@@ -814,7 +833,7 @@ export default function VisitAssignments() {
                     )}
                     {auto.answer2 && (
                       <div>
-                        <div className="font-medium mb-1">②の回答（割り当てに使用）</div>
+                        <div className="font-medium mb-1">②の回答（割り当てに使用。次回訪問はCSVの値を優先）</div>
                         <pre className="whitespace-pre-wrap bg-muted rounded p-2 max-h-80 overflow-y-auto">{auto.answer2}</pre>
                       </div>
                     )}
@@ -848,7 +867,7 @@ export default function VisitAssignments() {
                       <tr
                         className={`border-t border-border align-top ${hasDetails ? "cursor-pointer hover:bg-muted/50" : ""}`}
                         onClick={hasDetails ? () => setOpenRunLog(isOpen ? null : e.ranAt) : undefined}
-                        title={hasDetails ? "押すと止めた理由の詳細を開きます" : undefined}
+                        title={hasDetails ? "押すと止めた理由・補正の詳細を開きます" : undefined}
                       >
                         <td className="py-1 pr-2 whitespace-nowrap">{e.date}</td>
                         <td

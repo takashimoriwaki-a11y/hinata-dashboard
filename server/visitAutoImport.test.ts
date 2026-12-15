@@ -16,7 +16,7 @@ import {
   selectEveningCsv,
   shouldRunAutoImport,
 } from "../shared/visitAutoImport";
-import { appendRunLog, type RunLogEntry } from "../shared/visitAutoAssignRun";
+import { appendRunLog, describeRunOutcome, type RunLogEntry } from "../shared/visitAutoAssignRun";
 import { handleZestCsvInbox, inboxKeyMatches } from "./visitAssignInbox";
 import {
   __resetAutoImportLockForTest,
@@ -34,6 +34,7 @@ import {
   fillPromptDates,
   finalizeAutoAssign,
   prepareCsvForAutoAssign,
+  type AssignPayload,
   type GeminiTurn,
 } from "./visitAutoAssign";
 
@@ -117,6 +118,7 @@ function makeDeps(opts: {
   const chats: string[] = [];
   const logs: RunLogEntry[] = [];
   const replaced: Array<{ date: string; by: { id: number; name: string } }> = [];
+  const payloads: AssignPayload[] = [];
   const geminiCalls: GeminiTurn[][] = [];
   let lastRun = opts.lastRun ?? null;
   const assigned = new Set(opts.assigned ?? []);
@@ -134,6 +136,7 @@ function makeDeps(opts: {
     getAutoConfirm: async () => opts.autoConfirm ?? true,
     replaceAssignments: async (payload, by) => {
       replaced.push({ date: payload.date, by });
+      payloads.push(payload);
       assigned.add(payload.date);
       return { insertedCount: payload.assignments.reduce((n, a) => n + a.visits.length, 0), userCount: payload.assignments.length };
     },
@@ -160,10 +163,12 @@ function makeDeps(opts: {
       chats.push(t);
     },
   };
-  return { deps, chats, logs, replaced, geminiCalls, getLastRun: () => lastRun };
+  return { deps, chats, logs, replaced, payloads, geminiCalls, getLastRun: () => lastRun };
 }
 
 const noon: Inbox = { id: 1, fileName: NOON_FILE, receivedAt: at("11:41"), body: NOON_BYTES };
+/** CSVに次の予定がない（次回訪問を計算できない）夕方のCSV。AIが日時を答えると止まる */
+const eveningNoNext: Inbox = { id: 3, fileName: EVENING_FILE, receivedAt: at("19:31"), body: csvBytes(EVENING_ROWS.slice(0, 1)) };
 const evening: Inbox = { id: 2, fileName: EVENING_FILE, receivedAt: at("19:31"), body: EVENING_BYTES };
 
 // ===== 受け口 =====
@@ -359,7 +364,7 @@ describe("自動取込（19:40）", () => {
   });
 
   it("チェックで問題があって止まったら、直後にChatで理由を送る（氏名は書かない）", async () => {
-    const t = makeDeps({ inbox: [evening], answer: "【森本智保】\n［田中花子］次回訪問日時12月20日10時00分" });
+    const t = makeDeps({ inbox: [eveningNoNext], answer: "【森本智保】\n［田中花子］次回訪問日時12月20日10時00分" });
     const r = await runVisitAutoImportIfDue(t.deps);
     expect(r).toMatchObject({ status: "stopped", targetDate: TARGET, chatSent: true });
     expect(t.replaced).toEqual([]);
@@ -414,7 +419,7 @@ const MISMATCH_ANSWER = "【森本智保】\n［田中花子］次回訪問日�
 
 describe("停止理由の詳細（管理画面用）", () => {
   it("次回訪問の違いで止めたとき、利用者名・担当職員・①②の値・CSVの値を実行記録に残す", async () => {
-    const t = makeDeps({ inbox: [evening], answer: MISMATCH_ANSWER });
+    const t = makeDeps({ inbox: [eveningNoNext], answer: MISMATCH_ANSWER });
     await runVisitAutoImportIfDue(t.deps);
     const log = t.logs[0];
     expect(log).toMatchObject({ outcome: "stopped", problemCount: 1 });
@@ -425,7 +430,7 @@ describe("停止理由の詳細（管理画面用）", () => {
         patientName: "田中花子",
         staffName: "森本智保",
         ai: "12/20 10:00",
-        csv: "12/16 10:00",
+        csv: "未定",
       }),
     ]);
     // reasons（Chatにも使う）には氏名を入れない
@@ -433,7 +438,7 @@ describe("停止理由の詳細（管理画面用）", () => {
   });
 
   it("詳細があってもChatの文面は今と同じで、氏名は入らない", async () => {
-    const t = makeDeps({ inbox: [evening], answer: MISMATCH_ANSWER });
+    const t = makeDeps({ inbox: [eveningNoNext], answer: MISMATCH_ANSWER });
     await runVisitAutoImportIfDue(t.deps);
     expect(t.chats).toHaveLength(1);
     expect(t.chats[0]).toBe(
@@ -452,7 +457,7 @@ describe("停止理由の詳細（管理画面用）", () => {
       s.mockImplementation(() => {}),
     );
     try {
-      const t = makeDeps({ inbox: [evening], answer: MISMATCH_ANSWER });
+      const t = makeDeps({ inbox: [eveningNoNext], answer: MISMATCH_ANSWER });
       await runVisitAutoImportIfDue(t.deps);
       const out = spies.flatMap((s) => s.mock.calls.map((c) => c.map(String).join(" "))).join("\n");
       for (const name of ["田中", "花子", "森本", "智保", "西原"]) expect(out).not.toContain(name);
@@ -491,6 +496,73 @@ describe("停止理由の詳細（管理画面用）", () => {
   });
 });
 
+// ===== 次回訪問の補正（CSVの値を正とする） =====
+describe("次回訪問がCSVと違っても、CSVの値に直して確定する", () => {
+  const csvNext = { patientName: "田中花子", nextVisitDate: "2026-12-16", nextVisitTime: "10:00" };
+  const expectCorrected = (t: ReturnType<typeof makeDeps>) => {
+    expect(t.payloads).toHaveLength(1);
+    expect(t.payloads[0].assignments[0].visits).toEqual([expect.objectContaining(csvNext)]);
+    expect(t.logs[0]).toMatchObject({ outcome: "confirmed", problemCount: 0, nextVisitCorrectedCount: 1 });
+    expect(t.logs[0].details).toEqual([
+      expect.objectContaining({
+        kind: "next_visit_corrected", patientName: "田中花子", staffName: "森本智保", ai: "12/20 10:00", csv: "12/16 10:00",
+      }),
+    ]);
+    expect(describeRunOutcome(t.logs[0])).toBe("確定しました（1名・1件／次回訪問補正1件）");
+    expect(t.chats).toEqual([]);
+  };
+
+  it("19:40の自動取込（Chatは送らず、サーバーログに氏名を出さない）", async () => {
+    const spies = [vi.spyOn(console, "log"), vi.spyOn(console, "error"), vi.spyOn(console, "warn")].map((s) =>
+      s.mockImplementation(() => {}),
+    );
+    try {
+      const t = makeDeps({ inbox: [evening], answer: MISMATCH_ANSWER });
+      expect(await runVisitAutoImportIfDue(t.deps)).toMatchObject({ status: "confirmed", chatSent: false });
+      expectCorrected(t);
+      const out = spies.flatMap((s) => s.mock.calls.map((c) => c.map(String).join(" "))).join("\n");
+      for (const name of ["田中", "花子", "森本", "智保", "西原"]) expect(out).not.toContain(name);
+    } finally {
+      spies.forEach((s) => s.mockRestore());
+    }
+  });
+
+  it("受信済みCSVで今すぐ再実行", async () => {
+    const t = makeDeps({ inbox: [evening], answer: MISMATCH_ANSWER, now: at("21:00") });
+    expect((await runVisitAutoImportNow(t.deps, { id: 7, name: "管理者A" })).status).toBe("confirmed");
+    expectCorrected(t);
+  });
+
+  it("管理画面へのCSV手動投入（画面に返すプレビューもCSVの値）", async () => {
+    const t = makeDeps({});
+    const r = await runAutoAssignStep2(t.deps, {
+      bytes: EVENING_BYTES, todayKey: TODAY, targetDate: TARGET, answer1: ANSWER, assignedBy: { id: 5, name: "管理者" },
+    });
+    // makeDeps の既定の回答は正しいので補正なし
+    expect(r.corrections).toEqual([]);
+    const t2 = makeDeps({ answer: MISMATCH_ANSWER });
+    const r2 = await runAutoAssignStep2(t2.deps, {
+      bytes: EVENING_BYTES, todayKey: TODAY, targetDate: TARGET, answer1: MISMATCH_ANSWER, assignedBy: { id: 5, name: "管理者" },
+    });
+    expect(r2.decision).toBe("confirm");
+    expect(r2.corrections).toHaveLength(1);
+    expect(r2.preview.assignments[0].visits[0]).toMatchObject(csvNext);
+    expectCorrected(t2);
+  });
+
+  it("補正の詳細も7日で消え、件数は残る", () => {
+    const now = at("19:40");
+    const old: RunLogEntry = {
+      date: "2026-12-01", ranAt: new Date(now - 8 * 86400000).toISOString(), outcome: "confirmed", autoConfirm: true,
+      staffCount: 1, visitCount: 1, insertedCount: 1, problemCount: 0, reasons: [], nextVisitCorrectedCount: 1,
+      details: [{ kind: "next_visit_corrected", label: "x", message: "田中花子", patientName: "田中花子" }],
+    };
+    const [, kept] = appendRunLog([old], { ...old, ranAt: new Date(now).toISOString() }, 60, now);
+    expect(kept.details).toBeUndefined();
+    expect(describeRunOutcome(kept)).toBe("確定しました（1名・1件／次回訪問補正1件）");
+  });
+});
+
 // ===== 受信済みCSVで今すぐ再実行 =====
 describe("受信済みCSVで今すぐ再実行", () => {
   const ADMIN = { id: 7, name: "管理者A" };
@@ -516,12 +588,12 @@ describe("受信済みCSVで今すぐ再実行", () => {
   });
 
   it("問題があれば止めて、詳細を押した人の名前で残す（Chatは送らない）", async () => {
-    const t = makeDeps({ inbox: [evening], answer: MISMATCH_ANSWER, now: at("21:00") });
+    const t = makeDeps({ inbox: [eveningNoNext], answer: MISMATCH_ANSWER, now: at("21:00") });
     const r = await runVisitAutoImportNow(t.deps, ADMIN);
     expect(r.status).toBe("stopped");
     expect(t.replaced).toEqual([]);
     expect(t.logs[0]).toMatchObject({ outcome: "stopped", ranBy: "管理者A" });
-    expect(t.logs[0].details?.[0]).toMatchObject({ patientName: "田中花子", ai: "12/20 10:00", csv: "12/16 10:00" });
+    expect(t.logs[0].details?.[0]).toMatchObject({ patientName: "田中花子", ai: "12/20 10:00", csv: "未定" });
     expect(t.chats).toEqual([]);
   });
 
@@ -684,6 +756,7 @@ describe("手動実行（画面の①→②）は今までと同じ", () => {
       targetDate: TARGET,
       autoConfirm: true,
       problems: old.problems,
+      corrections: old.corrections,
       preview: old.preview,
       ranBy: "管理者",
       assign: async () => ({ insertedCount: 1, userCount: 1 }),

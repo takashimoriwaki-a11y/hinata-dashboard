@@ -433,16 +433,17 @@ describe("自動確定（本番運用）", () => {
   const PATIENTS = ["田中花子", "佐藤太郎", "鈴木一郎", "山本次郎"].map((name, i) => ({ id: 100 + i, name, team: "A", active: 1 }));
   const NOW = new Date("2026-12-08T11:00:00Z");
 
-  const run = async (csvBytes: Uint8Array, autoConfirm: boolean) => {
+  const run = async (csvBytes: Uint8Array, autoConfirm: boolean, answer2 = CORRECT_ANSWER) => {
     const prepared = prepareCsvForAutoAssign(csvBytes, TODAY, TARGET);
     const ev = evaluateAutoAssignAnswer({
-      prepared, targetDate: TARGET, answer1: CORRECT_ANSWER, answer2: CORRECT_ANSWER, staff: STAFF, patients: PATIENTS,
+      prepared, targetDate: TARGET, answer1: CORRECT_ANSWER, answer2, staff: STAFF, patients: PATIENTS,
     });
     const calls: AssignPayload[] = [];
     const out = await finalizeAutoAssign({
       targetDate: TARGET,
       autoConfirm,
       problems: ev.problems,
+      corrections: ev.corrections,
       preview: ev.preview,
       now: NOW,
       ranBy: "管理者",
@@ -451,7 +452,7 @@ describe("自動確定（本番運用）", () => {
         return { insertedCount: payload.assignments.reduce((n, a) => n + a.visits.length, 0), userCount: payload.assignments.length };
       },
     });
-    return { ...out, calls, problems: ev.problems };
+    return { ...out, calls, problems: ev.problems, corrections: ev.corrections };
   };
 
   it("オンで問題0件 → 確定される（保存処理が呼ばれ、記録は「確定」）", async () => {
@@ -498,6 +499,68 @@ describe("自動確定（本番運用）", () => {
     expect(r2.decision).toBe("trial");
     expect(r2.calls).toHaveLength(0);
     expect(r2.logEntry.outcome).toBe("trial");
+  });
+
+  // 森本の田中（CSV 12/11 09:30）を誤った日時に、西原の鈴木（CSV 12/16 14:00）を未定にした回答
+  const WRONG_NEXT = CORRECT_ANSWER.replace("12月11日9時30分", "12月10日14時00分").replace(
+    /(【西原ゆかり】\n［鈴木一郎］次回訪問日時)12月16日14時00分/,
+    "$1未定",
+  );
+
+  it("次回訪問だけが違う → 確定し、確定データの次回訪問はCSVの値になる", async () => {
+    const r = await run(SAMPLE_BYTES, true, WRONG_NEXT);
+    expect(r.problems).toEqual([]);
+    expect(r.decision).toBe("confirm");
+    // 正しい回答のときと同じ確定データになる（同日2回の佐藤・次回なしの佐藤も含む）
+    const correct = await run(SAMPLE_BYTES, true);
+    expect(r.calls).toEqual(correct.calls);
+    expect(r.calls[0].assignments.map((a) => a.visits.map((v) => [v.patientName, v.nextVisitDate, v.nextVisitTime]))).toEqual([
+      [
+        ["田中花子", "2026-12-11", "09:30"],
+        ["佐藤太郎", "2026-12-09", "15:00"],
+        ["鈴木一郎", "2026-12-16", "14:00"],
+        ["佐藤太郎", "", "unspecified"],
+      ],
+      [["鈴木一郎", "2026-12-16", "14:00"]],
+    ]);
+    expect(r.logEntry).toMatchObject({ outcome: "confirmed", problemCount: 0, reasons: [], nextVisitCorrectedCount: 2 });
+    expect(r.logEntry.details).toEqual([
+      expect.objectContaining({
+        label: "補正：次回訪問をCSVの値に直した", patientName: "田中花子", staffName: "森本智保", ai: "12/10 14:00", csv: "12/11 09:30",
+      }),
+      expect.objectContaining({ patientName: "鈴木一郎", staffName: "西原ゆかり", ai: "未定", csv: "12/16 14:00" }),
+    ]);
+    expect(describeRunOutcome(r.logEntry)).toBe("確定しました（2名・5件／次回訪問補正2件）");
+    // 補正がなければ記録に残さない
+    expect(correct.logEntry.nextVisitCorrectedCount).toBeUndefined();
+    expect(correct.logEntry.details).toBeUndefined();
+  });
+
+  it("次回訪問の違い＋未割当 → 止まる（補正は理由に数えない）", async () => {
+    const csv = SAMPLE + "\r\n" + row({ date: TARGET, start: "10:00", pl: "山本", pf: "次郎" });
+    const r = await run(utf8(csv), true, WRONG_NEXT);
+    expect(r.decision).toBe("stop");
+    expect(r.calls).toHaveLength(0);
+    expect(r.problems.map((p) => p.kind)).toEqual(["csv_unassigned"]);
+    expect(r.logEntry).toMatchObject({ outcome: "stopped", problemCount: 1, nextVisitCorrectedCount: 2 });
+    expect(r.logEntry.details?.map((d) => d.kind)).toEqual(["csv_unassigned", "next_visit_corrected", "next_visit_corrected"]);
+    expect(describeRunOutcome(r.logEntry)).toBe("止めました：ZESTで担当職員が未設定1件／次回訪問補正2件");
+  });
+
+  it("CSVから次回の日時を計算できない訪問で、AIが日時を答えた → これまでどおり止まる", async () => {
+    // 佐藤の2回目はCSVに次の予定がない
+    const r1 = await run(SAMPLE_BYTES, true, CORRECT_ANSWER.replace("［佐藤太郎］次回訪問日時未定", "［佐藤太郎］次回訪問日時12月20日9時00分"));
+    expect(r1.decision).toBe("stop");
+    expect(r1.calls).toHaveLength(0);
+    expect(r1.problems.map((p) => p.kind)).toEqual(["next_visit_mismatch"]);
+    expect(r1.corrections).toEqual([]);
+
+    // 田中の次の予定は開始時刻が空欄
+    const noTime = SAMPLE.replace('"2026-12-11","09:30"', '"2026-12-11",""');
+    expect(noTime).not.toBe(SAMPLE);
+    const r2 = await run(utf8(noTime), true);
+    expect(r2.decision).toBe("stop");
+    expect(r2.problems.map((p) => p.kind)).toEqual(["next_visit_mismatch"]);
   });
 
   it("設定の初期値はオン、明示的に false を保存したときだけオフ", () => {

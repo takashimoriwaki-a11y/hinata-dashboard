@@ -105,7 +105,7 @@ export async function runAutoAssignStep2(
   ]);
 
   const [staff, patients] = await Promise.all([deps.getStaff(), deps.getPatients()]);
-  const { parsed, preview, expected, problems } = evaluateAutoAssignAnswer({
+  const { parsed, preview, expected, problems, corrections } = evaluateAutoAssignAnswer({
     prepared,
     targetDate: input.targetDate,
     answer1: input.answer1,
@@ -120,6 +120,7 @@ export async function runAutoAssignStep2(
     targetDate: input.targetDate,
     autoConfirm,
     problems,
+    corrections,
     preview,
     ranBy: input.ranBy,
     assign: (payload) => deps.replaceAssignments(payload, input.assignedBy),
@@ -128,7 +129,7 @@ export async function runAutoAssignStep2(
   await deps.addRunLog(logEntry).catch((e) => console.error("[VisitAutoAssign] 実行記録の保存に失敗:", e));
   console.log(
     `[VisitAutoAssign] step2 ${input.targetDate} staff=${preview.stats.totalUsers} visits=${preview.stats.totalVisits} ` +
-      `problems=${problems.length} decision=${decision}${result ? ` inserted=${result.insertedCount}` : ""} ${Date.now() - startedAt}ms`,
+      `problems=${problems.length} corrected=${corrections.length} decision=${decision}${result ? ` inserted=${result.insertedCount}` : ""} ${Date.now() - startedAt}ms`,
   );
   return {
     answer2,
@@ -140,6 +141,8 @@ export async function runAutoAssignStep2(
     /** preview.assignments と同じ形で、各行がCSV上の「担当」か「同行」か（CSVにない行は null） */
     previewRoles: annotateVisitRoles(expected, parsed.assignments),
     problems,
+    /** 次回訪問をCSVの値に直した件（preview は直したあとの値） */
+    corrections,
     expectedStats: {
       staffCount: expected.assignments.length,
       visitCount: expected.assignments.reduce((n, a) => n + a.visits.length, 0),

@@ -4,7 +4,7 @@
  * 問題ごとの詳細（details）には利用者・職員の氏名が入る。管理画面（管理者）だけに返し、
  * Chat・サーバーログには出さない。受信CSVと同じく7日を過ぎた記録からは消す。
  */
-import type { CheckProblem, CheckProblemDetail } from "./visitAssignChecks";
+import type { CheckProblem, CheckProblemDetail, NextVisitCorrection } from "./visitAssignChecks";
 
 export const AUTO_CONFIRM_SETTING_KEY = "visit_assign_auto_confirm";
 export const RUN_LOG_SETTING_KEY = "visit_assign_run_log";
@@ -46,6 +46,9 @@ export const PROBLEM_KIND_LABELS: Record<CheckProblem["kind"], string> = {
   order_mismatch: "訪問順の違い（CSVとの差）",
 };
 
+/** 次回訪問の補正（止める理由ではない）の表示名 */
+export const NEXT_VISIT_CORRECTED_LABEL = "補正：次回訪問をCSVの値に直した";
+
 export type RunReason = { kind: string; label: string; count: number };
 
 /** 問題を種類ごとに数える（氏名は含めない） */
@@ -67,14 +70,14 @@ export type RunProblemDetail = CheckProblemDetail & {
   message: string;
 };
 
-/** 問題 → 実行記録に残す詳細（上限 RUN_LOG_DETAILS_MAX 件） */
+/** 問題・次回訪問の補正 → 実行記録に残す詳細（上限 RUN_LOG_DETAILS_MAX 件） */
 export function problemDetails(
-  problems: ReadonlyArray<Pick<CheckProblem, "kind" | "message" | "detail">>,
+  problems: ReadonlyArray<Pick<CheckProblem | NextVisitCorrection, "kind" | "message" | "detail">>,
   max = RUN_LOG_DETAILS_MAX,
 ): RunProblemDetail[] {
   return problems.slice(0, max).map((p) => ({
     kind: p.kind,
-    label: PROBLEM_KIND_LABELS[p.kind as CheckProblem["kind"]] ?? p.kind,
+    label: p.kind === "next_visit_corrected" ? NEXT_VISIT_CORRECTED_LABEL : (PROBLEM_KIND_LABELS[p.kind] ?? p.kind),
     message: p.message,
     ...(p.detail ?? {}),
   }));
@@ -96,7 +99,9 @@ export type RunLogEntry = {
   insertedCount?: number;
   problemCount: number;
   reasons: RunReason[];
-  /** 問題ごとの詳細（氏名を含む。管理画面だけに出す。7日を過ぎたら消す） */
+  /** AIの次回訪問がCSVと違い、CSVの値に直した件数（0件なら入れない） */
+  nextVisitCorrectedCount?: number;
+  /** 問題と次回訪問の補正の詳細（氏名を含む。管理画面だけに出す。7日を過ぎたら消す） */
   details?: RunProblemDetail[];
   /** 詳細が多すぎて省いた件数 */
   detailsOmitted?: number;
@@ -137,15 +142,16 @@ export function appendRunLog(
 
 /** 画面表示用の一行説明 */
 export function describeRunOutcome(e: RunLogEntry): string {
+  const corrected = e.nextVisitCorrectedCount ? `／次回訪問補正${e.nextVisitCorrectedCount}件` : "";
   switch (e.outcome) {
     case "confirmed":
-      return `確定しました（${e.staffCount}名・${e.insertedCount ?? e.visitCount}件）`;
+      return `確定しました（${e.staffCount}名・${e.insertedCount ?? e.visitCount}件${corrected}）`;
     case "stopped":
-      return `止めました：${e.reasons.map((r) => `${r.label}${r.count}件`).join("、")}`;
+      return `止めました：${e.reasons.map((r) => `${r.label}${r.count}件`).join("、")}${corrected}`;
     case "trial":
       return e.problemCount > 0
-        ? `試行（確定せず）：問題${e.problemCount}件（${e.reasons.map((r) => `${r.label}${r.count}件`).join("、")}）`
-        : `試行（確定せず）：問題なし（${e.staffCount}名・${e.visitCount}件）`;
+        ? `試行（確定せず）：問題${e.problemCount}件（${e.reasons.map((r) => `${r.label}${r.count}件`).join("、")}${corrected}）`
+        : `試行（確定せず）：問題なし（${e.staffCount}名・${e.visitCount}件${corrected}）`;
     case "error":
       return `エラーで止まりました：${e.error ?? "不明なエラー"}`;
   }

@@ -18,7 +18,13 @@ import {
   type MatchStats,
   type ParsedAssignment,
 } from "../shared/visitAssignParser";
-import { computeExpectedAssignments, runAssignmentChecks, type CheckProblem } from "../shared/visitAssignChecks";
+import {
+  applyCsvNextVisits,
+  computeExpectedAssignments,
+  runAssignmentChecks,
+  type CheckProblem,
+  type NextVisitCorrection,
+} from "../shared/visitAssignChecks";
 import {
   decideAutoAssign,
   problemDetails,
@@ -167,6 +173,7 @@ export async function callGemini(turns: GeminiTurn[]): Promise<string> {
 
 /**
  * ②の回答を解析し、マスタ照合・CSVから計算した正解との突き合わせを行う（Geminiは呼ばない）。
+ * 次回訪問日時はCSVから計算した値を正とする。AIと違っても止めず、preview（＝確定データ）をCSVの値にして corrections に残す。
  */
 export function evaluateAutoAssignAnswer(input: {
   prepared: Pick<PreparedCsv, "visits">;
@@ -177,12 +184,13 @@ export function evaluateAutoAssignAnswer(input: {
   patients: Array<{ id: number; name: string; team: string | null; active?: number | null }>;
 }) {
   const parsed = parseAssignmentText(input.answer2, input.targetDate);
-  const preview = matchAssignments(parsed.assignments, input.staff, input.patients);
   const expected = computeExpectedAssignments(input.prepared.visits, input.targetDate);
+  const { assignments, corrections } = applyCsvNextVisits(expected, parsed.assignments);
+  const preview = matchAssignments(assignments, input.staff, input.patients);
   const problems = runAssignmentChecks({
     targetDate: input.targetDate,
     expected,
-    aiAssignments: parsed.assignments,
+    aiAssignments: assignments,
     unparsedLines: parsed.unparsedLines,
     answerTexts: [
       { label: "①", text: input.answer1 },
@@ -194,7 +202,7 @@ export function evaluateAutoAssignAnswer(input: {
       a.visits.filter((v) => !v.matched).map((v) => `${v.patientName}（${a.userName}）`),
     ),
   });
-  return { parsed, preview, expected, problems };
+  return { parsed, preview, expected, problems, corrections };
 }
 
 export type AssignPayload = {
@@ -214,6 +222,8 @@ export async function finalizeAutoAssign(input: {
   targetDate: string;
   autoConfirm: boolean;
   problems: CheckProblem[];
+  /** 次回訪問をCSVの値に直した件（止める理由にはしない。実行記録に残すだけ） */
+  corrections: NextVisitCorrection[];
   preview: { assignments: ParsedAssignment[]; stats: MatchStats };
   assign: (payload: AssignPayload) => Promise<{ insertedCount: number; userCount: number }>;
   now?: Date;
@@ -224,6 +234,8 @@ export async function finalizeAutoAssign(input: {
   logEntry: RunLogEntry;
 }> {
   const decision = decideAutoAssign(input.autoConfirm, input.problems);
+  // 詳細は止めた理由を先に、補正を後に並べる（上限を超えたら補正から省く）
+  const detailItems = [...input.problems, ...input.corrections];
   const base = {
     date: input.targetDate,
     ranAt: (input.now ?? new Date()).toISOString(),
@@ -232,8 +244,9 @@ export async function finalizeAutoAssign(input: {
     visitCount: input.preview.stats.totalVisits,
     problemCount: input.problems.length,
     reasons: summarizeProblems(input.problems),
-    ...(input.problems.length > 0 ? { details: problemDetails(input.problems) } : {}),
-    ...(input.problems.length > RUN_LOG_DETAILS_MAX ? { detailsOmitted: input.problems.length - RUN_LOG_DETAILS_MAX } : {}),
+    ...(input.corrections.length > 0 ? { nextVisitCorrectedCount: input.corrections.length } : {}),
+    ...(detailItems.length > 0 ? { details: problemDetails(detailItems) } : {}),
+    ...(detailItems.length > RUN_LOG_DETAILS_MAX ? { detailsOmitted: detailItems.length - RUN_LOG_DETAILS_MAX } : {}),
     ...(input.ranBy ? { ranBy: input.ranBy } : {}),
   };
   if (decision !== "confirm") {

@@ -2,6 +2,7 @@
  * 自動割当てのチェック。
  * プロンプト①のルール（キャンセル除外・担当＋同行・開始時刻・担当者不問の次回訪問）をコードで再現した「正解」と、
  * Gemini（②ダブルチェック後）の回答を突き合わせる。問題が1つでもあれば自動確定しない。
+ * ただし次回訪問日時はCSVから機械的に決まるため、先に applyCsvNextVisits でCSVの値に置き換える（違っても止めない）。
  */
 import { cleanPersonName, type ZestVisit } from "./zestCsv";
 import type { MatchStats, RawAssignment } from "./visitAssignParser";
@@ -147,10 +148,64 @@ function fmtNext(date: string, time: string): string {
   return time && time !== "unspecified" ? `${m}/${d} ${time}` : `${m}/${d}（時刻なし）`;
 }
 
+/** 次回訪問をCSVの値に直した1件（問題ではないので止めない）。氏名を含むため Chat・サーバーログには出さない */
+export type NextVisitCorrection = {
+  kind: "next_visit_corrected";
+  message: string;
+  detail: CheckProblemDetail;
+};
+
+/**
+ * AIの回答の次回訪問日時を、CSVから計算した値に置き換える。違っていたものは corrections に残す。
+ * - 対応づけは runAssignmentChecks と同じ（職員ごと・利用者ごとに出現順）
+ * - CSVから次回の日時が計算できない訪問（期間内に次の予定がない・次の予定の開始時刻が空欄）は置き換えない。
+ *   AIと食い違えば runAssignmentChecks の next_visit_mismatch で止まる
+ * - CSVに対応する訪問がない行はそのまま（extra_visit などで止まる）
+ */
+export function applyCsvNextVisits(
+  expected: Pick<ReturnType<typeof computeExpectedAssignments>, "assignments">,
+  aiAssignments: RawAssignment[],
+): { assignments: RawAssignment[]; corrections: NextVisitCorrection[] } {
+  const key = (s: string) => cleanPersonName(s);
+  const remaining = new Map(
+    expected.assignments.map((e) => [
+      key(e.staffName),
+      { staffName: e.staffName, visits: e.visits.map((v) => ({ v, used: false })) },
+    ]),
+  );
+  const corrections: NextVisitCorrection[] = [];
+  const assignments = aiAssignments.map((a) => {
+    const pool = remaining.get(key(a.userName));
+    return {
+      ...a,
+      visits: a.visits.map((v) => {
+        const hit = pool?.visits.find((x) => !x.used && key(x.v.patientName) === key(v.patientName));
+        if (!pool || !hit) return v;
+        hit.used = true;
+        const ev = hit.v;
+        if (!ev.nextVisitDate || !/^\d{2}:\d{2}$/.test(ev.nextVisitTime)) return v;
+        if (v.nextVisitDate === ev.nextVisitDate && v.nextVisitTime === ev.nextVisitTime) return v;
+        const ai = fmtNext(v.nextVisitDate, v.nextVisitTime || "");
+        const csv = fmtNext(ev.nextVisitDate, ev.nextVisitTime);
+        const note = ev.nextIsUnassigned ? "CSVの次回予定は担当職員が未設定です" : undefined;
+        corrections.push({
+          kind: "next_visit_corrected",
+          message:
+            `${pool.staffName}：${ev.patientName}さんの次回訪問をCSVの値に直しました（AI：${ai} → CSV：${csv}）` +
+            (note ? `※${note}` : ""),
+          detail: { staffName: pool.staffName, patientName: ev.patientName, ai, csv, ...(note ? { note } : {}) },
+        });
+        return { ...v, nextVisitDate: ev.nextVisitDate, nextVisitTime: ev.nextVisitTime };
+      }),
+    };
+  });
+  return { assignments, corrections };
+}
+
 export function runAssignmentChecks(input: {
   targetDate: string;
   expected: ReturnType<typeof computeExpectedAssignments>;
-  /** ②の回答を解析した結果（マスタ照合前の生の名前） */
+  /** ②の回答を解析し、次回訪問をCSVの値に直した結果（マスタ照合前の生の名前） */
   aiAssignments: RawAssignment[];
   unparsedLines: string[];
   /** ①・②の回答本文（「未割当て」の記載チェック用） */
