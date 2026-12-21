@@ -416,9 +416,13 @@ function VisitCountCard() {
     staleTime: 3 * 60 * 1000,
   });
 
-  // データがない場合はフォールバック（isLoadingの場合も含む）
+  // データがない場合はフォールバック（isLoadingの場合も含む）。読み込みに失敗したときは下で「読み込めませんでした」と表示する
+  const loadFailed = !isLoading && !visitData;
   const data = visitData ?? {
-    currentMonth: "3月",
+    status: "ok" as const,
+    currentMonth: "",
+    currentYearMonth: "",
+    currentTabName: "",
     lastUpdatedDate: "—",
     mainActual: 0,
     subActual: 0,
@@ -431,11 +435,17 @@ function VisitCountCard() {
     diff: 0,
     dailyTarget: 0,
     dailyPoints: [],
-    prevMonth: "2月",
+    targetSource: null,
+    targetError: null,
+    targetWorkDays: 0,
+    targetElapsedWorkDays: 0,
+    prevMonth: "",
     prevTotalTarget: 0,
     prevTotalActual: 0,
     prevDiff: 0,
   };
+  const noSheet = data.status === "no_sheet";
+  const [tabYear, tabMonth] = data.currentTabName.split(".");
 
   const mainPct = data.mainDailyTargetCumul > 0 ? (data.mainActual / data.mainDailyTargetCumul) * 100 : 0;
   const subPct = data.subDailyTargetCumul > 0 ? (data.subActual / data.subDailyTargetCumul) * 100 : 0;
@@ -540,10 +550,36 @@ function VisitCountCard() {
           </button>
         </div>
         <p className="text-xs text-muted-foreground">
-          {data.currentMonth}（{data.lastUpdatedDate}時点の累計）
+          {loadFailed
+            ? "訪問件数を読み込めませんでした"
+            : noSheet
+              ? `${data.currentMonth}（料金表集計がまだありません）`
+              : `${data.currentMonth}（${data.lastUpdatedDate}時点の累計）`}
         </p>
+        {!loadFailed && (data.targetSource ? (
+          <p className="text-[11px] text-muted-foreground">
+            目標：件数管理表（前日まで {data.targetElapsedWorkDays}/{data.targetWorkDays} 稼働日・サブ0.5件換算込み）
+          </p>
+        ) : data.targetError ? (
+          <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">目標：{data.targetError}</p>
+        ) : null)}
       </CardHeader>
       <CardContent className="space-y-3 px-4 pb-3 flex-1">
+        {loadFailed ? (
+          <div className="rounded-xl border border-dashed border-amber-300 bg-amber-50/60 dark:bg-amber-950/30 p-4 text-sm text-amber-800 dark:text-amber-300">
+            訪問件数を読み込めませんでした。少し待ってから「更新」を押してください。
+          </div>
+        ) : noSheet ? (
+          <div className="rounded-xl border border-dashed border-amber-300 bg-amber-50/60 dark:bg-amber-950/30 p-4 space-y-1">
+            <p className="text-sm font-bold text-amber-800 dark:text-amber-300">
+              今月（{tabYear}年{tabMonth}月）の料金表集計がまだありません
+            </p>
+            <p className="text-xs text-amber-700 dark:text-amber-400">
+              料金表集計にタブ「{data.currentTabName}」ができると、実績が表示されます。
+              {data.mainTarget > 0 ? `（今月の月目標 ${data.mainTarget}件）` : ""}
+            </p>
+          </div>
+        ) : (
         <div className="grid grid-cols-3 gap-2">
           {/* メイン */}
           <div className="space-y-1.5 border-2 border-orange-400 dark:border-orange-500 rounded-xl p-2.5 bg-orange-50/50 dark:bg-orange-950/30">
@@ -619,15 +655,15 @@ function VisitCountCard() {
             <p className="text-2xl font-bold text-foreground tabular-nums">
               {animatedTotal}
               <span className="text-sm font-semibold text-emerald-600 dark:text-emerald-400 ml-1">
-                / {data.totalTargetEquiv}
+                / {data.totalTargetEquiv > 0 ? data.totalTargetEquiv : "—"}
               </span>
             </p>
-            <Progress value={animatedTotalPct} className="h-2" indicatorClassName={getPctBarColor(totalPct)} />
+            <Progress value={animatedTotalPct} className="h-2" indicatorClassName={data.totalTargetEquiv > 0 ? getPctBarColor(totalPct) : undefined} />
             <div className="flex items-center justify-between">
               <p className={cn(
                 "text-base font-extrabold",
-                getPctColor(totalPct)
-              )}>{Math.round(totalPct)}%</p>
+                data.totalTargetEquiv > 0 ? getPctColor(totalPct) : "text-muted-foreground"
+              )}>{data.totalTargetEquiv > 0 ? `${Math.round(totalPct)}%` : "—"}</p>
               {data.mainTarget > 0 && (
                 <p className="text-xs font-medium text-emerald-600/80 dark:text-emerald-400/80">月目標 {data.mainTarget + data.subTarget / 2}</p>
               )}
@@ -642,7 +678,9 @@ function VisitCountCard() {
             })()}
           </div>
         </div>
+        )}
 
+        {data.prevTotalTarget > 0 && (<>
         <Separator />
 
         {/* 先月実績 */}
@@ -706,6 +744,7 @@ function VisitCountCard() {
             </div>
           )}
         </div>
+        </>)}
       </CardContent>
     </Card>
     </>
