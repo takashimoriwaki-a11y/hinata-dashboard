@@ -558,7 +558,7 @@ function VisitCountCard() {
         </p>
         {!loadFailed && (data.targetSource ? (
           <p className="text-[11px] text-muted-foreground">
-            目標：件数管理表（前日まで {data.targetElapsedWorkDays}/{data.targetWorkDays} 稼働日・サブ0.5件換算込み）
+            目標：件数管理表（{data.lastUpdatedDate && data.status === "ok" ? `${data.lastUpdatedDate}まで` : "前日まで"} {data.targetElapsedWorkDays}/{data.targetWorkDays} 稼働日・サブ0.5件換算込み）
           </p>
         ) : data.targetError ? (
           <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">目標：{data.targetError}</p>

@@ -6,11 +6,13 @@ import {
   VISIT_TARGET_RANGE,
   VISIT_TARGET_SHEET_ID,
   jstYearMonth,
+  jstYesterdayLabel,
   monthTabName,
   parseStationTarget,
   pickSheetIdForTab,
   prevYearMonth,
   round1,
+  targetToLastActual,
   visitCountSheetIds,
   yearMonthKey,
   type StationTargetResult,
@@ -2157,10 +2159,10 @@ interface VisitData {
   totalActualEquiv: number;       // 合計実績（メイン換算: メイン + サブ/2。料金表集計 Q列）
   mainTarget: number;             // 月目標（件数管理表 C列・サブ0.5換算込み）
   subTarget: number;              // サブ月間目標（目標はメイン換算でまとめているため常に0）
-  mainDailyTargetCumul: number;   // 前日までの目標（件数管理表 F列）
+  mainDailyTargetCumul: number;   // 実績の最終日までの目標（件数管理表。入力が遅れている日は按分）
   subDailyTargetCumul: number;    // サブの目標累計（常に0）
-  totalTargetEquiv: number;       // 前日までの目標（件数管理表 F列）
-  diff: number;                   // 目標差（合計実績 − 前日までの目標）
+  totalTargetEquiv: number;       // 実績の最終日までの目標（同上）
+  diff: number;                   // 目標差（合計実績 − 実績の最終日までの目標）
   dailyTarget: number;            // 1日目標（月目標 ÷ 稼働日）
   dailyPoints: DailyPoint[];      // 日別データ（料金表集計の値）
   /** 目標の出どころ（読めたときだけ "件数管理表"） */
@@ -2168,7 +2170,7 @@ interface VisitData {
   /** 目標を読めなかった理由（読めたら null） */
   targetError: string | null;
   targetWorkDays: number;         // 当月の稼働日
-  targetElapsedWorkDays: number;  // 当月の経過稼働日（前日まで）
+  targetElapsedWorkDays: number;  // 実績の最終日までの稼働日
   // 前月実績（料金表集計の値）
   prevMonth: string;              // 前月表示（例: "11月"）
   prevTotalTarget: number;        // 前月 P列最終値（目標累計メイン換算）
@@ -2339,15 +2341,30 @@ async function loadVisitData(current: YearMonth): Promise<VisitData> {
     }
   }
 
+  // 目標は実績の最終日まで（料金表の入力が遅れている日は、件数管理表の月目標をP列の進み具合で按分）
+  let toDate: { target: number; elapsedWorkDays: number } | null = null;
+  if (target) {
+    const pAtLast = dailyPoints.find((d) => d.label === lastUpdatedDate)?.target ?? 0;
+    const pMonthEnd = dailyPoints.reduce((m, d) => Math.max(m, d.target), 0);
+    toDate = targetToLastActual(target, lastUpdatedDate, jstYesterdayLabel(), pAtLast, pMonthEnd);
+  }
+
   return {
     ...base,
     ...targetFields,
+    ...(toDate
+      ? {
+          mainDailyTargetCumul: round1(toDate.target),
+          totalTargetEquiv: round1(toDate.target),
+          targetElapsedWorkDays: toDate.elapsedWorkDays,
+        }
+      : {}),
     status: "ok",
     lastUpdatedDate,
     mainActual,
     subActual,
     totalActualEquiv: round1(totalActualEquiv),
-    diff: target ? round1(totalActualEquiv - target.targetToYesterday) : 0,
+    diff: toDate ? round1(totalActualEquiv - toDate.target) : 0,
     dailyPoints,
   };
 }

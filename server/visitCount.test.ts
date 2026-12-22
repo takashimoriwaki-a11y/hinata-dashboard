@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   VISIT_COUNT_DEFAULT_SHEET_ID,
   jstYearMonth,
+  jstYesterdayLabel,
   monthTabName,
   parseStationTarget,
   pickSheetIdForTab,
   prevYearMonth,
+  targetToLastActual,
   visitCountSheetIds,
   yearMonthKey,
 } from "./visitCount";
@@ -89,5 +91,34 @@ describe("parseStationTarget（ダッシュボード出力 A12:H18 の読み取�
     expect(parseStationTarget([], "2026-12").ok).toBe(false);
     expect(parseStationTarget([["全体", "2026-12", "#REF!", "22", "14", "934.5"]], "2026-12").ok).toBe(false);
     expect(parseStationTarget([["全体", "2026-12", "1468.5", "0", "14", "934.5"]], "2026-12").ok).toBe(false);
+  });
+});
+
+describe("targetToLastActual（実績の最終日までの目標）", () => {
+  const dec = { month: "2026-12", monthTarget: 1468.5, workDays: 22, elapsedWorkDays: 16, targetToYesterday: 1068 };
+
+  it("実績が昨日まで入っていれば件数管理表の前日までの目標", () => {
+    expect(targetToLastActual(dec, "12/22", "12/22", 1068, 1468.5)).toEqual({ target: 1068, elapsedWorkDays: 16 });
+  });
+
+  it("料金表の入力が1日遅れていれば、その日までの分に按分する（12/23未明・実績は12/21まで）", () => {
+    // 料金表集計のP列：12/21 = 1001.3、月末 = 1468.5（15/22稼働日）
+    expect(targetToLastActual(dec, "12/21", "12/22", 1001.3, 1468.5)).toEqual({ target: 1001.3, elapsedWorkDays: 15 });
+  });
+
+  it("P列が読めない・実績がないときは前日までの目標", () => {
+    expect(targetToLastActual(dec, "12/21", "12/22", 0, 0)).toEqual({ target: 1068, elapsedWorkDays: 16 });
+    expect(targetToLastActual(dec, "", "12/22", 0, 1468.5)).toEqual({ target: 1068, elapsedWorkDays: 16 });
+  });
+
+  it("料金表の月目標が件数管理表と違っても、進み具合の割合で按分する（2027.1は郡山分の567件だけ入力）", () => {
+    const jan = { month: "2027-01", monthTarget: 1217.75, workDays: 19, elapsedWorkDays: 3, targetToYesterday: 192.3 };
+    // P列：1/5 = 59.68、月末 = 567（2/19稼働日）
+    expect(targetToLastActual(jan, "1/5", "1/6", 59.68, 567)).toEqual({ target: 128.2, elapsedWorkDays: 2 });
+  });
+
+  it("jstYesterdayLabel は日本時間の昨日", () => {
+    expect(jstYesterdayLabel(new Date("2026-12-22T17:40:00Z"))).toBe("12/22"); // 12/23 2:40（日本時間）
+    expect(jstYesterdayLabel(new Date("2026-12-31T15:30:00Z"))).toBe("12/31"); // 1/1 0:30
   });
 });

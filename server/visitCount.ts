@@ -9,7 +9,7 @@
  * ここにはシートを読む処理を置かず、受け取った値を解釈する関数だけを置く（テストしやすくするため）。
  */
 
-/** 料金表集計の既定のファイル（■2026年度。年度は3月〜翌年2月のため 2027.1・2027.2 タブもここに入る見込み） */
+/** 料金表集計の既定のファイル（■2026年度・2026.1〜2026.12）。2027年からの年ごとのファイルは環境変数 VISIT_COUNT_SHEET_IDS で足す */
 export const VISIT_COUNT_DEFAULT_SHEET_ID = "1rS_ZMccLCy-XcRxbxlhTfNwhaCesdX7DBSZggjQUH58";
 
 /** 件数管理表（目標の読み先） */
@@ -117,4 +117,42 @@ export function parseStationTarget(rows: string[][], expectedMonth: string): Sta
 
 export function round1(n: number): number {
   return Math.round(n * 10) / 10;
+}
+
+/** 日本時間の「昨日」を料金表の日付ラベルの形（例: 12/22）で返す */
+export function jstYesterdayLabel(now: Date = new Date()): string {
+  const y = new Date(now.getTime() + 9 * 60 * 60 * 1000 - 24 * 60 * 60 * 1000);
+  return `${y.getUTCMonth() + 1}/${y.getUTCDate()}`;
+}
+
+export interface TargetToDate {
+  /** 実績の最終日までの目標 */
+  target: number;
+  /** 実績の最終日までの稼働日 */
+  elapsedWorkDays: number;
+}
+
+/**
+ * 実績の最終日（料金表に入力済みの最後の日）までの目標。
+ * - 最終日が昨日なら、件数管理表の「前日までの目標」をそのまま使う（職員ごとの稼働日で積み上げた正確な値）。
+ * - 料金表の入力が遅れていて最終日が昨日より前なら、料金表集計の目標累計（P列）の進み具合（その日の値 ÷ 月末の値）で
+ *   件数管理表の月目標を按分する。P列は稼働日だけ増えるので、稼働日の数え方は件数管理表と同じになる
+ *   （今井さんの水曜休みなど職員ごとの差は按分では反映されず、1件前後ずれることがある）。
+ * - 実績がまだない・P列が読めないときは「前日までの目標」を使う。
+ */
+export function targetToLastActual(
+  target: StationTarget,
+  lastActualLabel: string,
+  yesterdayLabel: string,
+  pAtLastActual: number,
+  pMonthEnd: number,
+): TargetToDate {
+  const yesterday = { target: target.targetToYesterday, elapsedWorkDays: target.elapsedWorkDays };
+  if (!lastActualLabel || lastActualLabel === yesterdayLabel) return yesterday;
+  if (!(pAtLastActual > 0) || !(pMonthEnd > 0) || pAtLastActual > pMonthEnd) return yesterday;
+  const ratio = pAtLastActual / pMonthEnd;
+  const prorated = round1(target.monthTarget * ratio);
+  // 按分した値が「前日までの目標」を超えることはない（入力が遅れている場合だけ使うため）
+  if (prorated > target.targetToYesterday) return yesterday;
+  return { target: prorated, elapsedWorkDays: Math.round(target.workDays * ratio) };
 }
