@@ -869,8 +869,8 @@ const handleClearPatient = () => {
                           </span>
                         )}
                       </span>
-                      {/* 料金表記入の横にチーム別スプレッドシートボタン（利用者選択時のみ表示） */}
-                      {task.id === "fee_sheet" && slotData.patientName && slotData.team && teamFeeUrl && (
+                      {/* 料金表記入・保険証確認の横にチーム別の利用者料金表ボタン（利用者選択時のみ表示。保険証確認のタブも料金表の中にあるため） */}
+                      {(task.id === "fee_sheet" || task.id === "insurance") && slotData.patientName && slotData.team && teamFeeUrl && (
                         <a
                           href={teamFeeUrl}
                           target="_blank"
