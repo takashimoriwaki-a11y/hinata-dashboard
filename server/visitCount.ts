@@ -156,3 +156,36 @@ export function targetToLastActual(
   if (prorated > target.targetToYesterday) return yesterday;
   return { target: prorated, elapsedWorkDays: Math.round(target.workDays * ratio) };
 }
+
+/** 件数管理表「ZEST予定」タブ（A 日付 / B 職員名 / C 件数 / D 区分 …） */
+export const VISIT_ZEST_RANGE = "'ZEST予定'!A2:D4000";
+
+/**
+ * サブ（同行）の件数を ZEST から数える。
+ * 料金表のサブ（K列）は加算の請求ができる同行だけを数えているため、ひなたDBでは使わない。
+ * 森脇崇・東さん・チーム内・他チームの同行をすべて数える方針（2026-12-21 決定）に合わせ、
+ * 件数管理表が取り込んでいる ZEST の予定（キャンセルを除く）から、区分「同行」の件数を足す。
+ * - 対象は今月の1日〜実績の最終日（料金表に入力済みの最後の日。例 "12/22"）。メインと同じ日までにそろえる。
+ * - 職員名が「未割当」の行は数えない。
+ * 実績の最終日が読めないときは null（呼び出し側で料金表の値を使う）。
+ */
+export function sumZestSubVisits(
+  rows: string[][],
+  ym: YearMonth,
+  lastActualLabel: string,
+): number | null {
+  const m = /^(\d{1,2})\/(\d{1,2})$/.exec((lastActualLabel ?? "").trim());
+  if (!m || Number(m[1]) !== ym.month) return null;
+  const lastDay = Number(m[2]);
+  let total = 0;
+  for (const r of rows) {
+    if ((r?.[3] ?? "").trim() !== "同行") continue;
+    if ((r?.[1] ?? "").trim() === "未割当") continue;
+    const d = /^(\d{4})\/(\d{1,2})\/(\d{1,2})$/.exec((r?.[0] ?? "").trim());
+    if (!d) continue;
+    if (Number(d[1]) !== ym.year || Number(d[2]) !== ym.month || Number(d[3]) > lastDay) continue;
+    const n = parseSheetNumber(r[2]);
+    if (n !== null && n > 0) total += n;
+  }
+  return total;
+}

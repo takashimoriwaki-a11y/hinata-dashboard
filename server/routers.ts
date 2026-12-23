@@ -5,6 +5,7 @@ import { google } from "googleapis";
 import {
   VISIT_TARGET_RANGE,
   VISIT_TARGET_SHEET_ID,
+  VISIT_ZEST_RANGE,
   jstYearMonth,
   jstYesterdayLabel,
   monthTabName,
@@ -12,6 +13,7 @@ import {
   pickSheetIdForTab,
   prevYearMonth,
   round1,
+  sumZestSubVisits,
   targetToLastActual,
   visitCountSheetIds,
   yearMonthKey,
@@ -2155,8 +2157,10 @@ interface VisitData {
   currentTabName: string;         // 料金表集計のタブ名（例: "2026.12"）
   lastUpdatedDate: string;        // 直近の実績更新日（例: "3/3"）
   mainActual: number;             // メイン実績累計（料金表集計 E列）
-  subActual: number;              // サブ実績累計（料金表集計 L列）
-  totalActualEquiv: number;       // 合計実績（メイン換算: メイン + サブ/2。料金表集計 Q列）
+  subActual: number;              // サブ実績累計（件数管理表のZEST予定の同行。読めないときは料金表集計 L列）
+  /** サブの出どころ（ZEST＝同行すべて／料金表＝請求できる同行だけ） */
+  subSource: "ZEST" | "料金表";
+  totalActualEquiv: number;       // 合計実績（メイン換算: メイン + サブ/2）
   mainTarget: number;             // 月目標（件数管理表 C列・サブ0.5換算込み）
   subTarget: number;              // サブ月間目標（目標はメイン換算でまとめているため常に0）
   mainDailyTargetCumul: number;   // 実績の最終日までの目標（件数管理表。入力が遅れている日は按分）
@@ -2289,6 +2293,7 @@ async function loadVisitData(current: YearMonth): Promise<VisitData> {
       lastUpdatedDate: "",
       mainActual: 0,
       subActual: 0,
+      subSource: "料金表",
       totalActualEquiv: 0,
       diff: 0,
       dailyPoints: [],
@@ -2341,6 +2346,23 @@ async function loadVisitData(current: YearMonth): Promise<VisitData> {
     }
   }
 
+  // サブは ZEST の同行をすべて数える（料金表のサブは請求できる同行だけのため）。メインは料金表のまま。
+  // 件数管理表の「ZEST予定」から、今月1日〜料金表の実績の最終日までの同行を足す。読めなければ料金表の値を使う。
+  let subSource: "ZEST" | "料金表" = "料金表";
+  if (lastUpdatedDate) {
+    try {
+      const zestRows = await fetchSheetValues(VISIT_TARGET_SHEET_ID, VISIT_ZEST_RANGE);
+      const zestSub = sumZestSubVisits(zestRows, current, lastUpdatedDate);
+      if (zestSub !== null) {
+        subActual = zestSub;
+        totalActualEquiv = mainActual + zestSub / 2;
+        subSource = "ZEST";
+      }
+    } catch (e) {
+      console.warn("[Visits] 件数管理表のZEST予定を読めないため、サブは料金表の値を使います:", e);
+    }
+  }
+
   // 目標は実績の最終日まで（料金表の入力が遅れている日は、件数管理表の月目標をP列の進み具合で按分）
   let toDate: { target: number; elapsedWorkDays: number } | null = null;
   if (target) {
@@ -2363,6 +2385,7 @@ async function loadVisitData(current: YearMonth): Promise<VisitData> {
     lastUpdatedDate,
     mainActual,
     subActual,
+    subSource,
     totalActualEquiv: round1(totalActualEquiv),
     diff: toDate ? round1(totalActualEquiv - toDate.target) : 0,
     dailyPoints,

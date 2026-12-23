@@ -7,6 +7,7 @@ import {
   parseStationTarget,
   pickSheetIdForTab,
   prevYearMonth,
+  sumZestSubVisits,
   targetToLastActual,
   visitCountSheetIds,
   yearMonthKey,
@@ -120,5 +121,33 @@ describe("targetToLastActual（実績の最終日までの目標）", () => {
   it("jstYesterdayLabel は日本時間の昨日", () => {
     expect(jstYesterdayLabel(new Date("2026-12-22T17:40:00Z"))).toBe("12/22"); // 12/23 2:40（日本時間）
     expect(jstYesterdayLabel(new Date("2026-12-31T15:30:00Z"))).toBe("12/31"); // 1/1 0:30
+  });
+});
+
+describe("sumZestSubVisits（サブはZESTの同行をすべて数える）", () => {
+  const rows = [
+    ["2026/12/1", "岡田萌実", "2", "同行"],
+    ["2026/12/1", "岡田萌実", "4", "通常"],
+    ["2026/12/2", "森脇崇", "1", "同行"],
+    ["2026/12/22", "東", "3", "同行"],
+    ["2026/12/23", "本智保", "5", "同行"],   // 実績の最終日より後
+    ["2026/12/20", "未割当", "1", "同行"],   // 未割当は数えない
+    ["2027/1/4", "松本千恵", "2", "同行"],    // 翌月
+    ["", "", "", ""],
+  ];
+  const dec = { year: 2026, month: 12 };
+
+  it("今月1日〜実績の最終日の同行を足す（森脇・東・他チームも含む）", () => {
+    expect(sumZestSubVisits(rows, dec, "12/22")).toBe(6);
+    expect(sumZestSubVisits(rows, dec, "12/1")).toBe(2);
+  });
+
+  it("実績の最終日が読めない・月が違うときは null", () => {
+    expect(sumZestSubVisits(rows, dec, "")).toBeNull();
+    expect(sumZestSubVisits(rows, dec, "1/4")).toBeNull();
+  });
+
+  it("翌月は翌月の分だけ", () => {
+    expect(sumZestSubVisits(rows, { year: 2027, month: 1 }, "1/4")).toBe(2);
   });
 });

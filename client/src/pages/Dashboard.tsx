@@ -426,6 +426,7 @@ function VisitCountCard() {
     lastUpdatedDate: "—",
     mainActual: 0,
     subActual: 0,
+    subSource: "料金表" as const,
     totalActualEquiv: 0,
     mainTarget: 0,
     subTarget: 0,
@@ -558,7 +559,7 @@ function VisitCountCard() {
         </p>
         {!loadFailed && (data.targetSource ? (
           <p className="text-[11px] text-muted-foreground">
-            目標：件数管理表（{data.lastUpdatedDate && data.status === "ok" ? `${data.lastUpdatedDate}まで` : "前日まで"} {data.targetElapsedWorkDays}/{data.targetWorkDays} 稼働日・サブ0.5件換算込み）
+            目標：件数管理表（{data.lastUpdatedDate && data.status === "ok" ? `${data.lastUpdatedDate}まで` : "前日まで"} {data.targetElapsedWorkDays}/{data.targetWorkDays} 稼働日・サブ0.5件換算込み）{data.subSource === "ZEST" ? "／サブ：ZESTの同行すべて" : data.status === "ok" ? "／サブ：料金表（請求分のみ）" : ""}
           </p>
         ) : data.targetError ? (
           <p className="text-[11px] font-medium text-amber-600 dark:text-amber-400">目標：{data.targetError}</p>
