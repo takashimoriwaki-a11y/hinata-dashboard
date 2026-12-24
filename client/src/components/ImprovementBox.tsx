@@ -2,7 +2,7 @@ import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { toast } from "sonner";
 import { useAuth } from "@/_core/hooks/useAuth";
-import { ChevronDown, ChevronUp, Lightbulb, Send, MessageSquare, User } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronUp, Lightbulb, Send, MessageSquare, RotateCcw, User } from "lucide-react";
 import { VoiceMicButton } from "@/components/VoiceMicButton";
 import { useVoiceInput } from "@/hooks/useVoiceInput";
 
@@ -35,8 +35,11 @@ export function ImprovementBox({ isNightMode }: ImprovementBoxProps) {
   const [category, setCategory] = useState<Category>("その他");
   const [content, setContent] = useState("");
   const [showList, setShowList] = useState(false);
+  const [showDone, setShowDone] = useState(false);
 
   const { user } = useAuth();
+  // 「済」を付けられるのは管理者・特級管理者
+  const canMarkDone = user?.role === "admin" || user?.role === "super_admin";
 
   // 音声入力フック（提案内容に追記）
   const voiceState = useVoiceInput({
@@ -60,6 +63,21 @@ export function ImprovementBox({ isNightMode }: ImprovementBoxProps) {
   const { data: suggestions, refetch } = trpc.improvement.list.useQuery(undefined, {
     enabled: showList,
   });
+
+  const setDoneMutation = trpc.improvement.setDone.useMutation({
+    onSuccess: (_res, vars) => {
+      toast.success(vars.done ? "「済」にしました" : "未対応に戻しました");
+      refetch();
+    },
+    onError: (err) => {
+      toast.error(`更新できませんでした: ${err.message}`);
+    },
+  });
+
+  // 未対応と済に分ける（サーバーは未対応→済の順で返す）
+  const openSuggestions = (suggestions ?? []).filter(s => s.doneAt == null);
+  const doneSuggestions = (suggestions ?? []).filter(s => s.doneAt != null);
+  const visibleSuggestions = showDone ? [...openSuggestions, ...doneSuggestions] : openSuggestions;
 
   const handleSubmit = () => {
     if (!content.trim()) {
@@ -227,27 +245,80 @@ export function ImprovementBox({ isNightMode }: ImprovementBoxProps) {
               ) : suggestions.length === 0 ? (
                 <p className={`text-center text-sm py-4 ${subText}`}>まだ提案はありません</p>
               ) : (
-                suggestions.map(s => (
-                  <div
-                    key={s.id}
-                    className={`rounded-xl p-3 border ${isNightMode ? "bg-gray-700/50 border-gray-600" : "bg-gray-50 border-gray-200"}`}
-                  >
-                    <div className="flex items-center justify-between mb-1.5">
-                      <span className={`text-xs px-2 py-0.5 rounded-full border font-medium ${catColors[s.category as Category] ?? catColors["その他"]}`}>
-                        {s.category}
-                      </span>
-                      <span className={`text-xs ${subText}`}>
-                        {s.createdByName}・{new Date(s.createdAt).toLocaleDateString("ja-JP", { month: "numeric", day: "numeric" })}
-                      </span>
-                    </div>
-                    <p className={`text-sm leading-relaxed ${isNightMode ? "text-gray-200" : "text-gray-800"}`}>{s.content}</p>
-                    {s.adminReply && (
-                      <div className={`mt-2 pt-2 border-t text-xs ${isNightMode ? "border-gray-600 text-gray-300" : "border-gray-200 text-gray-600"}`}>
-                        <span className="font-semibold">管理者より：</span> {s.adminReply}
+                <>
+                  {openSuggestions.length === 0 && !showDone && (
+                    <p className={`text-center text-sm py-4 ${subText}`}>未対応の提案はありません</p>
+                  )}
+                  {visibleSuggestions.map(s => {
+                    const isDone = s.doneAt != null;
+                    return (
+                      <div
+                        key={s.id}
+                        className={`rounded-xl p-3 border ${
+                          isDone
+                            ? (isNightMode ? "bg-gray-800/60 border-gray-700 opacity-70" : "bg-white border-gray-200 opacity-70")
+                            : (isNightMode ? "bg-gray-700/50 border-gray-600" : "bg-gray-50 border-gray-200")
+                        }`}
+                      >
+                        <div className="flex items-center justify-between mb-1.5 gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className={`text-xs px-2 py-0.5 rounded-full border font-medium ${catColors[s.category as Category] ?? catColors["その他"]}`}>
+                              {s.category}
+                            </span>
+                            {isDone && (
+                              <span className={`flex items-center gap-0.5 text-xs px-2 py-0.5 rounded-full border font-medium ${isNightMode ? "bg-emerald-900/40 text-emerald-300 border-emerald-700" : "bg-emerald-50 text-emerald-700 border-emerald-200"}`}>
+                                <CheckCircle2 className="w-3 h-3" />
+                                済
+                              </span>
+                            )}
+                          </div>
+                          <span className={`text-xs flex-shrink-0 ${subText}`}>
+                            {s.createdByName}・{new Date(s.createdAt).toLocaleDateString("ja-JP", { month: "numeric", day: "numeric" })}
+                          </span>
+                        </div>
+                        <p className={`text-sm leading-relaxed ${isDone ? "line-through decoration-1" : ""} ${isNightMode ? "text-gray-200" : "text-gray-800"}`}>{s.content}</p>
+                        {s.adminReply && (
+                          <div className={`mt-2 pt-2 border-t text-xs ${isNightMode ? "border-gray-600 text-gray-300" : "border-gray-200 text-gray-600"}`}>
+                            <span className="font-semibold">管理者より：</span> {s.adminReply}
+                          </div>
+                        )}
+                        {(isDone || canMarkDone) && (
+                          <div className="mt-2 flex items-center justify-between gap-2">
+                            <span className={`text-[11px] ${subText}`}>
+                              {isDone
+                                ? `済：${new Date(s.doneAt!).toLocaleDateString("ja-JP", { month: "numeric", day: "numeric" })}${s.doneByName ? `（${s.doneByName}）` : ""}`
+                                : ""}
+                            </span>
+                            {canMarkDone && (
+                              <button
+                                type="button"
+                                disabled={setDoneMutation.isPending}
+                                onClick={() => setDoneMutation.mutate({ id: s.id, done: !isDone })}
+                                className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all active:scale-95 disabled:opacity-50 ${
+                                  isDone
+                                    ? (isNightMode ? "border-gray-600 text-gray-300 hover:bg-gray-700" : "border-gray-300 text-gray-600 hover:bg-gray-100")
+                                    : (isNightMode ? "border-emerald-700 text-emerald-300 hover:bg-emerald-900/30" : "border-emerald-300 text-emerald-700 bg-emerald-50 hover:bg-emerald-100")
+                                }`}
+                              >
+                                {isDone ? <RotateCcw className="w-3 h-3" /> : <CheckCircle2 className="w-3 h-3" />}
+                                {isDone ? "未対応に戻す" : "済にする"}
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                ))
+                    );
+                  })}
+                  {doneSuggestions.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowDone(v => !v)}
+                      className={`w-full text-xs py-2 rounded-lg transition-all active:scale-95 ${isNightMode ? "text-gray-400 hover:bg-gray-700" : "text-gray-500 hover:bg-gray-100"}`}
+                    >
+                      {showDone ? "済の提案を隠す" : `済の提案を表示（${doneSuggestions.length}件）`}
+                    </button>
+                  )}
+                </>
               )}
             </div>
           )}

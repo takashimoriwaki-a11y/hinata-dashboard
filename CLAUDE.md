@@ -82,5 +82,11 @@
 - 前月の目標・実績は料金表集計の値（P・Q・R列）のまま。
 - 結果は1分間サーバーで使い回す（スプレッドシートを読む回数を抑えるため）。
 
+## 業務改善意見箱の「済」（`server/improvementDone.ts`・`ImprovementBox.tsx`）
+
+- 管理者・特級管理者が提案ごとに「済にする／未対応に戻す」を押せる（tRPC `improvement.setDone`）。
+- 済の記録は提案テーブルに列を足さず、`app_settings` の `improvement_done` に JSON（`{"提案ID": {"at": ms, "by": "名前"}}`）で持つ。本番DBのマイグレーションは不要。
+- 一覧（`improvement.list`）は未対応が先・済は後ろ。画面では済を隠し、「済の提案を表示（n件）」で開く。済の提案は取り消し線と「済：日付（名前）」を出す。
+
 ## テスト
 - `npx vitest run`：環境変数が必要なテスト5件（gemini / google-oauth / sheets）は、ローカルでは以前から失敗する。

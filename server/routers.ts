@@ -9564,17 +9564,33 @@ ${todayStr}
         return { success: true, id: insertId };
       }),
 
-    /** 提案一覧を取得する */
+    /** 提案一覧を取得する（未対応が先、済は後ろ。済の情報は app_settings の improvement_done） */
     list: protectedProcedure.query(async () => {
-      const { getImprovementSuggestions } = await import("./db");
-      return await getImprovementSuggestions(200);
+      const { getImprovementSuggestions, getSetting } = await import("./db");
+      const { IMPROVEMENT_DONE_SETTING_KEY, parseImprovementDoneMap, attachImprovementDone } = await import("./improvementDone");
+      const rows = await getImprovementSuggestions(200);
+      const doneMap = parseImprovementDoneMap(await getSetting(IMPROVEMENT_DONE_SETTING_KEY, "{}"));
+      return attachImprovementDone(rows, doneMap);
     }),
+
+    /** 管理者：提案を「済」にする／未対応に戻す */
+    setDone: protectedProcedure
+      .input(z.object({ id: z.number().int().positive(), done: z.boolean() }))
+      .mutation(async ({ ctx, input }) => {
+        if (ctx.user.role !== "admin" && ctx.user.role !== "super_admin") throw new TRPCError({ code: "FORBIDDEN" });
+        const { getSetting, setSetting } = await import("./db");
+        const { IMPROVEMENT_DONE_SETTING_KEY, parseImprovementDoneMap, updateImprovementDoneMap } = await import("./improvementDone");
+        const current = parseImprovementDoneMap(await getSetting(IMPROVEMENT_DONE_SETTING_KEY, "{}"));
+        const next = updateImprovementDoneMap(current, input.id, input.done, ctx.user.name ?? "管理者", Date.now());
+        await setSetting(IMPROVEMENT_DONE_SETTING_KEY, JSON.stringify(next));
+        return { success: true };
+      }),
 
     /** 管理者：提案に返信する */
     reply: protectedProcedure
       .input(z.object({ id: z.number().int(), reply: z.string().min(1) }))
       .mutation(async ({ ctx, input }) => {
-        if (ctx.user.role !== 'admin') throw new TRPCError({ code: 'FORBIDDEN' });
+        if (ctx.user.role !== 'admin' && ctx.user.role !== 'super_admin') throw new TRPCError({ code: 'FORBIDDEN' });
         const { replyToImprovementSuggestion } = await import("./db");
         await replyToImprovementSuggestion(input.id, input.reply, ctx.user.name ?? "管理者");
         return { success: true };
